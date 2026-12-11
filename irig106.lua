@@ -34,7 +34,13 @@
          * Over UDP (one message per datagram, Chapter 26) and TCP
            (back-to-back messages, e.g. LTC delivery)
          * RF Network Messages (RFNM, Chapter 24.3) via "Decode As"
-    5. A file reader so Wireshark can open raw .ch10 / .c10 recordings
+    5. RTSP (RFC 2326 / 7826) control sessions used to set up media streams
+         * Requests/replies, every header, Transport parameters, CSeq matching
+           with response time, SDP bodies, interleaved '$' frames
+         * UDP ports negotiated in SETUP replies are bound automatically to
+           RTP/RTCP, Chapter 10 UDP or TmNS (preference)
+         * Default TCP ports 554 and 8554 plus a heuristic on any TCP port
+    6. A file reader so Wireshark can open raw .ch10 / .c10 recordings
        directly (File > Open). Each Chapter 11 packet becomes one frame.
 
   DATA TYPE COVERAGE (Chapter 11 payloads decoded in detail)
@@ -104,6 +110,11 @@
     tmns.a24.chan_id == 3                 Appendix 24-A messages for Ch11 channel 3
     tmns.a24.data_type == 0x19            Appendix 24-A packages carrying 1553
     ch10udp.seq                           UDP transfer sequence numbers
+    rtsplua                               RTSP control messages
+    rtsplua.method == "SETUP"             RTSP SETUP requests
+    rtsplua.status >= 400                 RTSP error replies
+    rtsplua.transport.client_port         negotiated client media ports
+    rtsplua.time > 0.5                    slow RTSP replies
 
   TESTED WITH: Wireshark/TShark 4.2 (Lua 5.2). Uses only APIs available
   since Wireshark 3.6. No external Lua modules are needed (bit fields are
@@ -2310,6 +2321,479 @@ function p_file.dissector(tvb, pinfo, tree)
 end
 
 --------------------------------------------------------------------------------
+-- SECTION 13A: RTSP (Real Time Streaming Protocol, RFC 2326 / RFC 7826)
+--------------------------------------------------------------------------------
+--
+-- RTSP is the text "remote control" used by recorders, ground stations and
+-- video sources to set up and control media streams (DESCRIBE -> SETUP ->
+-- PLAY -> TEARDOWN). The media itself flows separately: usually RTP over UDP
+-- on ports negotiated in the SETUP Transport header, or interleaved in the
+-- same TCP connection using '$' framing.
+--
+-- Wireshark has a built-in RTSP dissector. This one adds, for telemetry use:
+--   * every header split out, Transport parameters as individual fields
+--   * request <-> response matching by CSeq (with response time)
+--   * SDP bodies handed to Wireshark's SDP dissector, text bodies by line
+--   * interleaved binary frames ($, channel, length) decoded
+--   * the UDP ports negotiated in SETUP replies bound to a dissector of your
+--     choice: RTP/RTCP, IRIG-106 Chapter 10 UDP, or TmNS (pref), so the media
+--     stream following an RTSP setup is decoded without manual "Decode As".
+--
+-- Message layout (text, lines end in CRLF):
+--
+--   Request:   METHOD SP Request-URI SP RTSP/1.0 CRLF      e.g. SETUP rtsp://rec/ch3 RTSP/1.0
+--   Response:  RTSP/1.0 SP Status-Code SP Reason CRLF      e.g. RTSP/1.0 200 OK
+--              Header-Name: value CRLF   (repeated)
+--              CRLF                      (blank line ends the headers)
+--              [body of Content-Length bytes, e.g. SDP]
+--
+--   Interleaved binary data (RFC 2326 s10.12), inside the same TCP stream:
+--     +------+---------+-----------------+----------------------+
+--     | '$'  | channel | length (16, BE) | data (length bytes)  |
+--     +------+---------+-----------------+----------------------+
+--     Even channel = RTP, odd channel = RTCP (per "interleaved=0-1").
+--
+--   Transport header example:
+--     Transport: RTP/AVP;unicast;client_port=5000-5001;server_port=6000-6001;ssrc=1234ABCD
+--
+-- Filter prefix is "rtsplua" so it never collides with the built-in "rtsp".
+
+local p_rtsp = Proto("rtsplua", "RTSP (IRIG-106 plugin)")
+
+local RTSP_METHODS = {
+    OPTIONS = true, DESCRIBE = true, ANNOUNCE = true, SETUP = true, PLAY = true,
+    PAUSE = true, TEARDOWN = true, GET_PARAMETER = true, SET_PARAMETER = true,
+    REDIRECT = true, RECORD = true, PLAY_NOTIFY = true,
+}
+
+-- RFC 2326 section 7.1.1 / RFC 7826 status codes.
+local RTSP_STATUS = {
+    [100] = "Continue", [200] = "OK", [201] = "Created", [250] = "Low on Storage Space",
+    [300] = "Multiple Choices", [301] = "Moved Permanently", [302] = "Moved Temporarily",
+    [303] = "See Other", [304] = "Not Modified", [305] = "Use Proxy",
+    [400] = "Bad Request", [401] = "Unauthorized", [402] = "Payment Required",
+    [403] = "Forbidden", [404] = "Not Found", [405] = "Method Not Allowed",
+    [406] = "Not Acceptable", [407] = "Proxy Authentication Required",
+    [408] = "Request Time-out", [410] = "Gone", [411] = "Length Required",
+    [412] = "Precondition Failed", [413] = "Request Entity Too Large",
+    [414] = "Request-URI Too Large", [415] = "Unsupported Media Type",
+    [451] = "Parameter Not Understood", [452] = "Conference Not Found",
+    [453] = "Not Enough Bandwidth", [454] = "Session Not Found",
+    [455] = "Method Not Valid in This State", [456] = "Header Field Not Valid for Resource",
+    [457] = "Invalid Range", [458] = "Parameter Is Read-Only",
+    [459] = "Aggregate Operation Not Allowed", [460] = "Only Aggregate Operation Allowed",
+    [461] = "Unsupported Transport", [462] = "Destination Unreachable",
+    [500] = "Internal Server Error", [501] = "Not Implemented", [502] = "Bad Gateway",
+    [503] = "Service Unavailable", [504] = "Gateway Time-out",
+    [505] = "RTSP Version Not Supported", [551] = "Option Not Supported",
+}
+
+-- What to do with UDP ports announced in SETUP replies.
+local MEDIA_NONE, MEDIA_RTP, MEDIA_CH10, MEDIA_TMNS = 0, 1, 2, 3
+
+p_rtsp.prefs.tcp_ports = Pref.range("RTSP TCP ports", "554,8554",
+    "TCP ports decoded by this RTSP dissector. NOTE: this takes the ports over from " ..
+    "Wireshark's built-in RTSP dissector; clear the field to leave them to it.", 65535)
+p_rtsp.prefs.heuristic = Pref.bool("Enable TCP heuristic", true,
+    "Recognise RTSP on any TCP port (first line must be 'METHOD uri RTSP/x.y' or 'RTSP/x.y nnn')")
+p_rtsp.prefs.media = Pref.enum("Decode media ports from SETUP replies as", MEDIA_RTP,
+    "UDP ports in the Transport header of a successful SETUP reply (client_port, " ..
+    "server_port, port) and interleaved channels are bound to this dissector",
+    { { 1, "Do not bind", MEDIA_NONE }, { 2, "RTP / RTCP (built-in)", MEDIA_RTP },
+      { 3, "IRIG 106 Chapter 10 UDP transport", MEDIA_CH10 }, { 4, "TmNS data messages", MEDIA_TMNS } }, false)
+
+local frs = {
+    req_line  = ProtoField.string("rtsplua.request", "Request line"),
+    resp_line = ProtoField.string("rtsplua.response", "Status line"),
+    method    = ProtoField.string("rtsplua.method", "Method"),
+    uri       = ProtoField.string("rtsplua.uri", "Request-URI"),
+    version   = ProtoField.string("rtsplua.version", "Version"),
+    status    = ProtoField.uint16("rtsplua.status", "Status code", base.DEC, RTSP_STATUS),
+    reason    = ProtoField.string("rtsplua.reason", "Reason phrase"),
+    header    = ProtoField.string("rtsplua.header", "Header"),
+    cseq      = ProtoField.uint32("rtsplua.cseq", "CSeq", base.DEC),
+    session   = ProtoField.string("rtsplua.session", "Session ID"),
+    sess_to   = ProtoField.uint32("rtsplua.session.timeout", "Session timeout (s)", base.DEC),
+    ctype     = ProtoField.string("rtsplua.content_type", "Content-Type"),
+    clen      = ProtoField.uint32("rtsplua.content_length", "Content-Length", base.DEC),
+    range     = ProtoField.string("rtsplua.range", "Range"),
+    rtpinfo   = ProtoField.string("rtsplua.rtp_info", "RTP-Info"),
+    public    = ProtoField.string("rtsplua.public", "Public method"),
+    transport = ProtoField.string("rtsplua.transport", "Transport"),
+    tr_spec   = ProtoField.string("rtsplua.transport.spec", "Transport spec"),
+    tr_cast   = ProtoField.string("rtsplua.transport.cast", "Delivery"),
+    tr_dest   = ProtoField.string("rtsplua.transport.destination", "Destination"),
+    tr_src    = ProtoField.string("rtsplua.transport.source", "Source"),
+    tr_cport  = ProtoField.string("rtsplua.transport.client_port", "Client port(s)"),
+    tr_sport  = ProtoField.string("rtsplua.transport.server_port", "Server port(s)"),
+    tr_port   = ProtoField.string("rtsplua.transport.port", "Multicast port(s)"),
+    tr_il     = ProtoField.string("rtsplua.transport.interleaved", "Interleaved channels"),
+    tr_ttl    = ProtoField.uint8 ("rtsplua.transport.ttl", "TTL", base.DEC),
+    tr_ssrc   = ProtoField.string("rtsplua.transport.ssrc", "SSRC"),
+    tr_mode   = ProtoField.string("rtsplua.transport.mode", "Mode"),
+    tr_param  = ProtoField.string("rtsplua.transport.param", "Parameter"),
+    body      = ProtoField.bytes ("rtsplua.body", "Message body"),
+    body_line = ProtoField.string("rtsplua.body.line", "Body line"),
+    resp_in   = ProtoField.framenum("rtsplua.response_in", "Response in frame", base.NONE, frametype and frametype.RESPONSE),
+    req_in    = ProtoField.framenum("rtsplua.request_in", "Request in frame", base.NONE, frametype and frametype.REQUEST),
+    req_meth  = ProtoField.string("rtsplua.request_method", "Request method"),
+    rtime     = ProtoField.double("rtsplua.time", "Response time (s, us resolution)"),
+    bound     = ProtoField.string("rtsplua.media_bound", "Media port bound"),
+    il        = ProtoField.bytes ("rtsplua.interleaved", "Interleaved frame"),
+    il_chan   = ProtoField.uint8 ("rtsplua.interleaved.channel", "Channel", base.DEC),
+    il_len    = ProtoField.uint16("rtsplua.interleaved.length", "Length", base.DEC),
+    il_data   = ProtoField.bytes ("rtsplua.interleaved.data", "Data"),
+}
+p_rtsp.fields = frs
+
+local exr = {
+    err_status = ProtoExpert.new("rtsplua.expert.status", "RTSP error response",
+                    expert.group.RESPONSE_CODE, expert.severity.WARN),
+    no_cseq    = ProtoExpert.new("rtsplua.expert.no_cseq", "RTSP message without CSeq",
+                    expert.group.PROTOCOL, expert.severity.WARN),
+    no_resp    = ProtoExpert.new("rtsplua.expert.unmatched", "RTSP response without a matching request in capture",
+                    expert.group.SEQUENCE, expert.severity.NOTE),
+}
+p_rtsp.experts = exr
+
+-- tcp.stream lets us key request/response matching per TCP connection.
+local f_tcp_stream = Field.new("tcp.stream")
+
+-- State rebuilt on every (re)dissection pass (see p_rtsp.init):
+local rtsp_reqs  = {}   -- "stream:cseq" -> { frame=, method=, ts= }  (latest request)
+local rtsp_match = {}   -- "frame:cseq"  -> { other=frame, method=, dt=, is_req= }
+local rtsp_il    = {}   -- "stream:chan" -> "rtp" | "rtcp"            (from Transport)
+local rtsp_bound = {}   -- { {table, port, dissector}, ... }          (to undo on init)
+local rtsp_bound_set = {}
+
+function p_rtsp.init()
+    for _, b in ipairs(rtsp_bound) do pcall(function() b[1]:remove(b[2], b[3]) end) end
+    rtsp_reqs, rtsp_match, rtsp_il, rtsp_bound, rtsp_bound_set = {}, {}, {}, {}, {}
+end
+
+-- Target dissector for negotiated media ports, per preference.
+-- Returns (dissector_for_even_port, dissector_for_odd_port, label).
+local function media_targets()
+    local m = p_rtsp.prefs.media
+    if m == MEDIA_RTP then
+        return Dissector.get("rtp"), Dissector.get("rtcp"), "RTP/RTCP"
+    elseif m == MEDIA_CH10 then
+        return p_udp.dissector, nil, "Chapter 10 UDP"
+    elseif m == MEDIA_TMNS then
+        return p_tmns.dissector, nil, "TmNS"
+    end
+    return nil, nil, nil
+end
+
+-- Bind "a" or "a-b" port spec on UDP. First port = media, second = control.
+local function bind_ports(spec, tree, range)
+    local d1, d2, label = media_targets()
+    if not d1 or not spec then return end
+    local a, b = spec:match("^(%d+)%-(%d+)$")
+    a = tonumber(a or spec:match("^(%d+)$")); b = tonumber(b)
+    local udp = DissectorTable.get("udp.port")
+    local function bind(port, d, what)
+        if not port or port == 0 or not d then return end
+        local key = port .. "/" .. what
+        if not rtsp_bound_set[key] then
+            udp:add(port, d)
+            rtsp_bound[#rtsp_bound + 1] = { udp, port, d }
+            rtsp_bound_set[key] = true
+        end
+        tree:add(frs.bound, range, string.format("UDP %d -> %s", port, what)):set_generated()
+    end
+    bind(a, d1, label)
+    if b and d2 then bind(b, d2, "RTCP") end
+end
+
+-- Parse one Transport header value into the tree; returns list of spec tables.
+local function parse_transport(tree, range, value)
+    local specs = {}
+    for spec in value:gmatch("[^,]+") do
+        spec = spec:gsub("^%s+", ""):gsub("%s+$", "")
+        local st = tree:add(frs.tr_spec, range, spec)
+        local t = { params = {} }
+        local first = true
+        for part in spec:gmatch("[^;]+") do
+            if first then
+                t.profile = part
+                st:set_text("Transport spec: " .. part)
+                first = false
+            else
+                local k, v = part:match("^%s*([%w_%-]+)%s*=%s*(.-)%s*$")
+                k = (k or part:match("^%s*(.-)%s*$")):lower()
+                t.params[k] = v or true
+                if k == "unicast" or k == "multicast" then st:add(frs.tr_cast, range, k)
+                elseif k == "destination" then st:add(frs.tr_dest, range, v or "")
+                elseif k == "source" then st:add(frs.tr_src, range, v or "")
+                elseif k == "client_port" then st:add(frs.tr_cport, range, v or "")
+                elseif k == "server_port" then st:add(frs.tr_sport, range, v or "")
+                elseif k == "port" then st:add(frs.tr_port, range, v or "")
+                elseif k == "interleaved" then st:add(frs.tr_il, range, v or "")
+                elseif k == "ttl" and tonumber(v) then st:add(frs.tr_ttl, range, tonumber(v))
+                elseif k == "ssrc" then st:add(frs.tr_ssrc, range, v or "")
+                elseif k == "mode" then st:add(frs.tr_mode, range, v or "")
+                else st:add(frs.tr_param, range, part) end
+            end
+        end
+        specs[#specs + 1] = t
+    end
+    return specs
+end
+
+-- Does the data at off look like the start of an RTSP message?
+-- Returns true for a complete, valid first line. If allow_partial is set
+-- (we are on an RTSP port, or continuing a stream), a first line that is cut
+-- off by the segment boundary but starts like RTSP also counts, so TCP
+-- reassembly can collect the rest.
+local function rtsp_looks_like(tvb, off, allow_partial)
+    local n = math.min(tvb:len() - off, 512)
+    if n < 1 then return false end
+    local s = tvb(off, n):raw()
+    local line = s:match("^([^\r\n]*)")
+    local complete = s:find("[\r\n]") ~= nil
+    if complete then
+        if line:match("^RTSP/%d%.%d %d%d%d") then return true end
+        local m = line:match("^([%u_]+) %S+ RTSP/%d%.%d$")
+        return m ~= nil and RTSP_METHODS[m] == true
+    end
+    if not allow_partial then return false end
+    if ("RTSP/"):sub(1, #line) == line:sub(1, 5) and #line >= 4 then return true end
+    local m = line:match("^([%u_]+) ")
+    return m ~= nil and RTSP_METHODS[m] == true
+end
+
+-- Decode one interleaved '$' frame (4-byte header + data).
+local function rtsp_interleaved(tvb, pinfo, tree, off, dlen, stream)
+    local chan = tvb(off + 1, 1):uint()
+    local it = tree:add(p_rtsp, tvb(off, 4 + dlen))
+    it:set_text(string.format("RTSP interleaved frame: channel %d, %d bytes", chan, dlen))
+    it:add(frs.il, tvb(off, 4 + dlen)):set_hidden()     -- filterable as rtsplua.interleaved
+    it:add(frs.il_chan, tvb(off + 1, 1))
+    it:add(frs.il_len, tvb(off + 2, 2))
+    if dlen == 0 then return "$" .. chan end
+    local sub = tvb(off + 4, dlen):tvb()
+    -- Which dissector? Transport "interleaved=a-b" tells us; even = media.
+    local kind = rtsp_il[stream .. ":" .. chan] or ((chan % 2 == 0) and "rtp" or "rtcp")
+    local d1, d2 = media_targets()
+    local d = (kind == "rtp") and d1 or d2
+    if d then
+        local ok = pcall(function() d:call(sub, pinfo, it) end)
+        if not ok then it:add(frs.il_data, tvb(off + 4, dlen)) end
+    else
+        it:add(frs.il_data, tvb(off + 4, dlen))
+    end
+    return string.format("$%d(%d)", chan, dlen)
+end
+
+-- Decode one complete RTSP text message: headers [off, off+hlen) + body.
+local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
+    local hdr = tvb(off, hlen):raw()
+    local mt = tree:add(p_rtsp, tvb(off, hlen + blen))
+
+    -- Walk lines keeping byte offsets for accurate highlighting.
+    local lines, pos = {}, 1
+    while pos <= #hdr do
+        local e = hdr:find("\n", pos, true) or #hdr
+        local raw = hdr:sub(pos, e)
+        local text = raw:gsub("\r?\n$", "")
+        if #text > 0 then lines[#lines + 1] = { text = text, off = off + pos - 1, len = #text } end
+        pos = e + 1
+    end
+    if #lines == 0 then return nil end
+
+    local first = lines[1]
+    local frange = tvb(first.off, first.len)
+    local is_req, method, status, info
+    local ver, code, reason = first.text:match("^(RTSP/%d%.%d) (%d%d%d) ?(.*)$")
+    if ver then
+        status = tonumber(code)
+        local st = mt:add(frs.resp_line, frange, first.text)
+        st:add(frs.version, frange, ver)
+        st:add(frs.status, frange, status)
+        st:add(frs.reason, frange, reason)
+        if status >= 400 then st:add_proto_expert_info(exr.err_status, string.format("%d %s", status, reason)) end
+        info = string.format("Reply: %d %s", status, reason)
+    else
+        local m, uri, v = first.text:match("^([%u_]+) (%S+) (RTSP/%d%.%d)$")
+        if not m then
+            mt:add(frs.header, frange, first.text):append_text(" (unrecognised start line)")
+            return "RTSP ?"
+        end
+        is_req, method = true, m
+        local rt = mt:add(frs.req_line, frange, first.text)
+        rt:add(frs.method, frange, m); rt:add(frs.uri, frange, uri); rt:add(frs.version, frange, v)
+        info = m .. " " .. uri
+    end
+
+    -- Headers.
+    local cseq, ctype, specs, session
+    for i = 2, #lines do
+        local L = lines[i]
+        local r = tvb(L.off, L.len)
+        local name, value = L.text:match("^([^:]+):%s*(.-)%s*$")
+        local ht = mt:add(frs.header, r, L.text)
+        if name then
+            local n = name:lower()
+            if n == "cseq" and tonumber(value) then
+                cseq = tonumber(value); ht:add(frs.cseq, r, cseq)
+            elseif n == "session" then
+                local id, to = value:match("^([^;]+);%s*timeout=(%d+)")
+                session = id or value
+                ht:add(frs.session, r, session)
+                if to then ht:add(frs.sess_to, r, tonumber(to)) end
+            elseif n == "content-type" then
+                ctype = value:lower(); ht:add(frs.ctype, r, value)
+            elseif n == "content-length" and tonumber(value) then
+                ht:add(frs.clen, r, tonumber(value))
+            elseif n == "range" then ht:add(frs.range, r, value)
+            elseif n == "rtp-info" then ht:add(frs.rtpinfo, r, value)
+            elseif n == "public" or n == "allow" then
+                for pm in value:gmatch("[^,%s]+") do ht:add(frs.public, r, pm) end
+            elseif n == "transport" then
+                local tt = ht:add(frs.transport, r, value)
+                specs = parse_transport(tt, r, value)
+                specs.range, specs.tree = r, tt
+            end
+        end
+    end
+    if not cseq then mt:add_proto_expert_info(exr.no_cseq) end
+
+    -- Request/response matching (computed on the first pass, replayed later).
+    if cseq then
+        local fkey = pinfo.number .. ":" .. cseq
+        if not pinfo.visited then
+            local skey = stream .. ":" .. cseq
+            if is_req then
+                rtsp_reqs[skey] = { frame = pinfo.number, method = method, ts = pinfo.abs_ts }
+            else
+                local rq = rtsp_reqs[skey]
+                if rq then
+                    rtsp_match[fkey] = { other = rq.frame, method = rq.method, dt = math.floor((pinfo.abs_ts - rq.ts) * 1e6 + 0.5) / 1e6, is_req = false }
+                    rtsp_match[rq.frame .. ":" .. cseq] = { other = pinfo.number, method = rq.method, is_req = true }
+                end
+            end
+        end
+        local mi = rtsp_match[fkey]
+        if mi and mi.is_req then
+            mt:add(frs.resp_in, tvb(off, 0), mi.other):set_generated()
+        elseif mi then
+            mt:add(frs.req_in, tvb(off, 0), mi.other):set_generated()
+            mt:add(frs.req_meth, tvb(off, 0), mi.method):set_generated()
+            mt:add(frs.rtime, tvb(off, 0), mi.dt):set_generated()
+            method = mi.method
+            info = info .. " (" .. mi.method .. ")"
+        elseif not is_req then
+            mt:add_proto_expert_info(exr.no_resp)
+        end
+    end
+
+    -- A successful SETUP reply fixes the transport: bind media ports and
+    -- remember interleaved channel numbers for this TCP stream.
+    if specs and not is_req and status and status >= 200 and status < 300
+       and (method == "SETUP" or method == nil) then
+        for _, sp in ipairs(specs) do
+            local p = sp.params
+            if type(p.interleaved) == "string" then
+                local a, b = p.interleaved:match("^(%d+)%-?(%d*)$")
+                if a then
+                    rtsp_il[stream .. ":" .. a] = "rtp"
+                    if b ~= "" then rtsp_il[stream .. ":" .. b] = "rtcp" end
+                end
+            elseif not pinfo.visited then
+                bind_ports(type(p.client_port) == "string" and p.client_port or nil, specs.tree, specs.range)
+                bind_ports(type(p.server_port) == "string" and p.server_port or nil, specs.tree, specs.range)
+                bind_ports(type(p.port) == "string" and p.port or nil, specs.tree, specs.range)
+            end
+        end
+    end
+
+    -- Body.
+    if blen > 0 then
+        local bo = off + hlen
+        local bt = mt:add(frs.body, tvb(bo, blen))
+        bt:set_text(string.format("Message body (%d bytes%s)", blen, ctype and (", " .. ctype) or ""))
+        local sdp = Dissector.get("sdp")
+        if ctype and ctype:find("application/sdp", 1, true) and sdp then
+            local saved = tostring(pinfo.cols.info)
+            pcall(function() sdp:call(tvb(bo, blen):tvb(), pinfo, bt) end)
+            pinfo.cols.info = saved
+        elseif ctype and ctype:find("^text/") then
+            local body, p2 = tvb(bo, blen):raw(), 1
+            while p2 <= #body do
+                local e = body:find("\n", p2, true) or #body
+                local ln = body:sub(p2, e):gsub("\r?\n$", "")
+                if #ln > 0 then bt:add(frs.body_line, tvb(bo + p2 - 1, #ln), (ln:gsub("[%c\128-\255]", "."))) end
+                p2 = e + 1
+            end
+        end
+    end
+
+    mt:append_text(": " .. info)
+    return info
+end
+
+-- Main entry: a TCP payload that may hold several RTSP messages and/or
+-- interleaved frames, or only part of one (then ask TCP for more data).
+function p_rtsp.dissector(tvb, pinfo, tree)
+    local len = tvb:len()
+    if len == 0 then return 0 end
+    if tvb(0, 1):uint() ~= 0x24 and not rtsp_looks_like(tvb, 0, true) then return 0 end
+    pinfo.cols.protocol = "RTSP"
+    local fs = f_tcp_stream()
+    local stream = fs and fs.value or 0
+    local off, infos = 0, {}
+    while off < len do
+        local rem = len - off
+        if tvb(off, 1):uint() == 0x24 then
+            -- '$' interleaved frame
+            if rem < 4 then
+                pinfo.desegment_offset, pinfo.desegment_len = off, DESEGMENT_ONE_MORE_SEGMENT
+                break
+            end
+            local dlen = tvb(off + 2, 2):uint()
+            if rem < 4 + dlen then
+                pinfo.desegment_offset, pinfo.desegment_len = off, 4 + dlen - rem
+                break
+            end
+            infos[#infos + 1] = rtsp_interleaved(tvb, pinfo, tree, off, dlen, stream)
+            off = off + 4 + dlen
+        elseif rtsp_looks_like(tvb, off, true) then
+            -- Find the blank line ending the headers.
+            local s = tvb(off, math.min(rem, 65535)):raw()
+            local e, sep = s:find("\r\n\r\n", 1, true), 4
+            if not e then e, sep = s:find("\n\n", 1, true), 2 end
+            if not e then
+                pinfo.desegment_offset, pinfo.desegment_len = off, DESEGMENT_ONE_MORE_SEGMENT
+                break
+            end
+            local hlen = e - 1 + sep
+            local cl = tonumber(s:sub(1, hlen):lower():match("\ncontent%-length:%s*(%d+)")) or 0
+            if rem < hlen + cl then
+                pinfo.desegment_offset, pinfo.desegment_len = off, hlen + cl - rem
+                break
+            end
+            infos[#infos + 1] = rtsp_message(tvb, pinfo, tree, off, hlen, cl, stream) or "?"
+            off = off + hlen + cl
+        else
+            tree:add(p_rtsp, tvb(off, rem)):append_text(" (continuation / unrecognised data)")
+            break
+        end
+    end
+    if #infos > 0 then pinfo.cols.info = table.concat(infos, ", ") end
+    pinfo.cols.protocol = "RTSP"   -- interleaved payload dissectors may change it
+    return len
+end
+
+local function rtsp_heuristic(tvb, pinfo, tree)
+    if not p_rtsp.prefs.heuristic or tvb:len() < 8 then return false end
+    if not rtsp_looks_like(tvb, 0) then return false end
+    pinfo.conversation = p_rtsp
+    p_rtsp.dissector(tvb, pinfo, tree)
+    return true
+end
+
+--------------------------------------------------------------------------------
 -- SECTION 14: Registration
 --------------------------------------------------------------------------------
 local udp_table = DissectorTable.get("udp.port")
@@ -2330,9 +2814,31 @@ local function apply_ports()
     reregister(udp_table, "tmns_udp", p_tmns.prefs.udp_port, p_tmns)
     reregister(tcp_table, "tmns_tcp", p_tmns.prefs.tcp_port, p_tmns_tcp)
 end
+-- RTSP: a port range preference. Parse "554,8554,9000-9002" ourselves so we
+-- can remove exactly what we added when the preference changes.
+local rtsp_ports_reg = {}
+local function apply_rtsp_ports()
+    for _, port in ipairs(rtsp_ports_reg) do tcp_table:remove(port, p_rtsp) end
+    rtsp_ports_reg = {}
+    for item in tostring(p_rtsp.prefs.tcp_ports or ""):gmatch("[^,%s]+") do
+        local a, b = item:match("^(%d+)%-(%d+)$")
+        a, b = tonumber(a or item), tonumber(b or item)
+        if a and b and b - a < 1024 then
+            for port = a, b do
+                if port > 0 and port < 65536 then
+                    tcp_table:add(port, p_rtsp)
+                    rtsp_ports_reg[#rtsp_ports_reg + 1] = port
+                end
+            end
+        end
+    end
+end
+
 p_udp.prefs_changed  = apply_ports
 p_tmns.prefs_changed = apply_ports
+p_rtsp.prefs_changed = apply_rtsp_ports
 apply_ports()
+apply_rtsp_ports()
 
 -- "Decode As..." entries for every transport.
 udp_table:add_for_decode_as(p_udp)
@@ -2341,11 +2847,13 @@ udp_table:add_for_decode_as(p_rfnm)
 udp_table:add_for_decode_as(p_ch11)
 tcp_table:add_for_decode_as(p_tcp)
 tcp_table:add_for_decode_as(p_tmns_tcp)
+tcp_table:add_for_decode_as(p_rtsp)
 
 -- Heuristics. TmNS is tried first: its check (length == datagram length,
 -- version nibble 1) is very specific, as is the Ch10 checksum check.
 p_tmns:register_heuristic("udp", tmns_heuristic)
 p_udp:register_heuristic("udp", ch10udp_heuristic)
+p_rtsp:register_heuristic("tcp", rtsp_heuristic)
 
 -- Link-layer registration for frames produced by the .ch10 file reader.
 if WTAP_ENCAP then
