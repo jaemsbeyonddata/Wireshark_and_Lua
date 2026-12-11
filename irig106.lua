@@ -2509,8 +2509,10 @@ end
 -- Parse one Transport header value into the tree; returns list of spec tables.
 local function parse_transport(tree, range, value)
     local specs = {}
-    for spec in value:gmatch("[^,]+") do
-        spec = spec:gsub("^%s+", ""):gsub("%s+$", "")
+    for raw_spec in value:gmatch("[^,]+") do
+        -- Copy into a new local: Lua 5.5 makes for-loop variables read-only,
+        -- so assigning to raw_spec itself would fail to compile there.
+        local spec = raw_spec:gsub("^%s+", ""):gsub("%s+$", "")
         local st = tree:add(frs.tr_spec, range, spec)
         local t = { params = {} }
         local first = true
