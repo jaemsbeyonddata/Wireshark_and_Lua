@@ -113,3 +113,9 @@ RCC/IRIG Standard 106: Chapter 10 (Digital Recording), Chapter 11 (Recorder
 Data Packet Format), Chapter 24 (TmNS Message Formats), Chapter 26 (TmNS Data
 Message Transfer Protocol); RCC 123-20 (IRIG 106 Chapter 10 Programmers'
 Handbook); RFC 2326 / RFC 7826 (RTSP).
+
+## License
+
+Copyright (c) 2026 James Y. Licensed under the GNU General Public License,
+version 2 or (at your option) any later version, the same license as
+Wireshark. See [LICENSE](LICENSE).
