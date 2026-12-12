@@ -16,6 +16,16 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
   `rtsplua.range.end`), exact to the nanosecond.
 - `rtsplua.speed` and `rtsplua.bandwidth` fields, with a warning when one
   request carries both (Ch.26 26.4.1.3).
+- PTP time-lock flagging for TmNS. A message with DataSourceTimeLockFlag set
+  gets a `tmns.expert.time_unlocked` warning, a `tmns.time_unlocked` field,
+  "[Time not locked]" in the Info column, and a link to the frame where the
+  unlocked run began (`tmns.time_unlocked.since`). Changes are tracked per
+  source address and MDID: `tmns.expert.lock_lost` (warning) and
+  `tmns.expert.lock_regained` (note) mark where lock was lost and regained.
+
+### Changed
+- `tmns.expert.health` now fires only for DataSourceHealthFlag. It used to
+  fire for the time-lock flag too; that case now has its own expert.
 
 ### Fixed
 - Requests with a method the plugin did not know (for example a conformance

@@ -131,6 +131,9 @@
     tmns.flags.frag != 0                  fragmented TmNS messages
     tmns.msg_type == 1                    Appendix 24-A (Chapter 11 data) messages
     tmns.flags.eod == 1                   end of data (EOD indicator or last message)
+    tmns.time_unlocked                    messages whose source is not PTP-locked
+    tmns.expert.lock_lost                 where a source lost PTP time lock
+    tmns.expert.lock_regained             where a source got PTP time lock back
     tmns.a24.chan_id == 3                 Appendix 24-A messages for Ch11 channel 3
     tmns.a24.data_type == 0x19            Appendix 24-A packages carrying 1553
     ch10udp.seq                           UDP transfer sequence numbers
@@ -718,6 +721,10 @@ local ft = {
     ppad     = ProtoField.bytes ("tmns.pkg.pad", "Padding"),
     trailing = ProtoField.bytes ("tmns.trailing", "Message padding / trailing bytes"),
     unsynced = ProtoField.bytes ("tmns.unsynced", "Data before the next TmNSMessageHeader (stream out of sync)"),
+    -- Generated: PTP time-lock tracking per data source (source address + MDID).
+    unlocked = ProtoField.bool  ("tmns.time_unlocked", "DataSource time not locked to IEEE-1588 master"),
+    unl_since= ProtoField.framenum("tmns.time_unlocked.since", "Not locked since frame"),
+    lock_prev= ProtoField.framenum("tmns.time_lock.prev", "Previous message from this source (before the lock change)"),
     -- Appendix 24-A (MessageType 1): Chapter 11 fields carried in TmNS fields
     a_mdid_usr = ProtoField.uint32("tmns.a24.mdid_user", "MDID user-defined bits", base.HEX, nil, 0xFFFF0000),
     a_chan     = ProtoField.uint32("tmns.a24.chan_id", "Chapter 11 Channel ID", base.DEC, nil, 0x0000FFFF),
@@ -782,7 +789,13 @@ local ext = {
                     expert.group.MALFORMED, expert.severity.ERROR),
     eod       = ProtoExpert.new("tmns.expert.eod", "End of data",
                     expert.group.SEQUENCE, expert.severity.CHAT),
-    health    = ProtoExpert.new("tmns.expert.health", "DataSource reports an error / time not locked",
+    health    = ProtoExpert.new("tmns.expert.health", "DataSource reports an error",
+                    expert.group.SEQUENCE, expert.severity.NOTE),
+    unlocked  = ProtoExpert.new("tmns.expert.time_unlocked", "DataSource time not locked to the IEEE-1588 (PTP) master",
+                    expert.group.SEQUENCE, expert.severity.WARN),
+    lock_lost = ProtoExpert.new("tmns.expert.lock_lost", "DataSource lost PTP time lock",
+                    expert.group.SEQUENCE, expert.severity.WARN),
+    lock_back = ProtoExpert.new("tmns.expert.lock_regained", "DataSource regained PTP time lock",
                     expert.group.SEQUENCE, expert.severity.NOTE),
     resync    = ProtoExpert.new("tmns.expert.resync", "TCP stream out of sync: bytes skipped to the next message header",
                     expert.group.SEQUENCE, expert.severity.WARN),
@@ -2064,6 +2077,36 @@ local function dissect_a24_packages(tvb, pinfo, msg_tree, pt, o, present, tsec, 
     return o, npk, summary
 end
 
+-- PTP time-lock tracking (DataSourceTimeLockFlag, MessageFlags bit 2).
+-- Keyed by source address + MDID. Filled on the first pass in frame order and
+-- remembered per message, so later redissections show the same result.
+local tmns_lock_state = {}   -- key -> { unlocked = bool, since = frame, last = frame }
+local tmns_lock_seen  = {}   -- frame:offset:key:seq -> { prev, since, change = "lost"|"back"|nil }
+
+local function tmns_lock_check(tvb, pinfo, mdid, mdsn, unlocked)
+    local key = tostring(pinfo.src) .. ":" .. tostring(pinfo.src_port) .. ":" .. mdid
+    local id = string.format("%d:%d:%s:%d", pinfo.number, tvb:offset(), key, mdsn)
+    if tmns_lock_seen[id] or pinfo.visited then return tmns_lock_seen[id] end
+    local st = tmns_lock_state[key]
+    local rec = { prev = st and st.last or nil }
+    if unlocked then
+        if st and st.unlocked then rec.since = st.since
+        else
+            rec.since = pinfo.number
+            if st then rec.change = "lost" end
+        end
+    elseif st and st.unlocked then
+        rec.change, rec.since = "back", st.since
+    end
+    tmns_lock_state[key] = { unlocked = unlocked, since = unlocked and rec.since or nil, last = pinfo.number }
+    tmns_lock_seen[id] = rec
+    return rec
+end
+
+function p_tmns.init()
+    tmns_lock_state, tmns_lock_seen = {}, {}
+end
+
 -- Decode one TmNSDataMessage that starts at tvb offset 0.
 local function dissect_tmns_message(tvb, pinfo, tree)
     local len = tvb:len()
@@ -2112,7 +2155,30 @@ local function dissect_tmns_message(tvb, pinfo, tree)
     end
     local tt = h:add(ft.mtime, tvb(16, 8), NSTime(tsec, tns))
     tt:add(ft.mtime_s, tvb(16, 4)); tt:add(ft.mtime_ns, tvb(20, 4))
-    if bits(flags, 1, 2) ~= 0 then h:add_proto_expert_info(ext.health) end
+    if bits(flags, 1, 1) == 1 then h:add_proto_expert_info(ext.health) end
+
+    -- PTP time lock. The EoD Indicator carries no source time, so skip it.
+    local unlocked = bits(flags, 2, 1) == 1
+    local lk = nil
+    if not (flags == 0x0001 and mdid == 0 and mlen == 24) then
+        lk = tmns_lock_check(tvb, pinfo, mdid, mdsn, unlocked)
+    end
+    if unlocked then
+        local ui = h:add(ft.unlocked, tvb(2, 2), true):set_generated()
+        ui:add_proto_expert_info(ext.unlocked)
+        t:append_text(" [Time not locked]")
+        if lk and lk.since then h:add(ft.unl_since, lk.since):set_generated() end
+    end
+    if lk then
+        if lk.change and lk.prev then h:add(ft.lock_prev, lk.prev):set_generated() end
+        if lk.change == "lost" then
+            h:add_proto_expert_info(ext.lock_lost, string.format(
+                "MDID 0x%08X lost PTP time lock (was locked in frame %d)", mdid, lk.prev))
+        elseif lk.change == "back" then
+            h:add_proto_expert_info(ext.lock_back, string.format(
+                "MDID 0x%08X regained PTP time lock (not locked since frame %d)", mdid, lk.since))
+        end
+    end
 
     -- End of data (Chapter 24 EndOfDataFlag; Chapter 26 section 26.4.2.2).
     -- The standalone "End of Data Indicator" a source sends before closing an
@@ -2191,8 +2257,9 @@ local function dissect_tmns_message(tvb, pinfo, tree)
         pinfo.cols.info:append("End of Data Indicator ")
         return present
     end
-    pinfo.cols.info:append(string.format("%s%sMDID=0x%08X Seq=%d Len=%d %s%s%s%s ",
+    pinfo.cols.info:append(string.format("%s%s%sMDID=0x%08X Seq=%d Len=%d %s%s%s%s ",
         bits(flags, 0, 1) == 1 and "[End of Data] " or "",
+        unlocked and "[Time not locked] " or "",
         a24 and "[App 24-A] " or "", mdid, mdsn, mlen,
         frag ~= 0 and ("[" .. TMNS_FRAG[frag] .. "] ") or "",
         npk > 0 and (npk .. " pkg ") or "",

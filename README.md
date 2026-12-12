@@ -76,6 +76,8 @@ ch11.1553.bsw.me == 1              1553 messages with errors
 ch11.hdr_cksum.bad                 corrupt Chapter 11 headers
 tmns.mdid == 0x00001234            one TmNS message definition
 tmns.flags.eod == 1                end of data
+tmns.time_unlocked                 messages whose source is not PTP-locked
+tmns.expert.lock_lost              where a source lost PTP time lock
 tmns.a24.data_type == 0x19         Appendix 24-A packages carrying 1553
 tmns.expert.resync                 TmNS TCP stream lost and regained sync
 rtsplua.method == "SETUP"          RTSP SETUP requests
