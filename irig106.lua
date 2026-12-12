@@ -34,12 +34,15 @@
          * Over UDP (one message per datagram, Chapter 26) and TCP
            (back-to-back messages, e.g. LTC delivery)
          * RF Network Messages (RFNM, Chapter 24.3) via "Decode As"
+         * End of Data Indicator (Chapter 26) and EndOfDataFlag called out
     5. RTSP (RFC 2326 / 7826) control sessions used to set up media streams
          * Requests/replies, every header, Transport parameters, CSeq matching
            with response time, SDP bodies, interleaved '$' frames
          * UDP ports negotiated in SETUP replies are bound automatically to
            RTP/RTCP, Chapter 10 UDP or TmNS (preference)
-         * Default TCP ports 554 and 8554 plus a heuristic on any TCP port
+         * Chapter 26 RTSPControlChannel: TMNS/TMNSP transports bind the
+           RTSPDataChannel (separate TCP socket or UDP) to the TmNS decoder
+         * Default TCP ports 554, 8554, 55554 plus a heuristic on any TCP port
     6. A file reader so Wireshark can open raw .ch10 / .c10 recordings
        directly (File > Open). Each Chapter 11 packet becomes one frame.
 
@@ -107,6 +110,7 @@
     tmns.pkg.pdid == 0x00000100           one TmNS package definition
     tmns.flags.frag != 0                  fragmented TmNS messages
     tmns.msg_type == 1                    Appendix 24-A (Chapter 11 data) messages
+    tmns.flags.eod == 1                   end of data (EOD indicator or last message)
     tmns.a24.chan_id == 3                 Appendix 24-A messages for Ch11 channel 3
     tmns.a24.data_type == 0x19            Appendix 24-A packages carrying 1553
     ch10udp.seq                           UDP transfer sequence numbers
@@ -741,6 +745,8 @@ local ext = {
                     expert.group.MALFORMED, expert.severity.WARN),
     pkg_len   = ProtoExpert.new("tmns.expert.pkg_len", "PackageLength exceeds message payload",
                     expert.group.MALFORMED, expert.severity.ERROR),
+    eod       = ProtoExpert.new("tmns.expert.eod", "End of data",
+                    expert.group.SEQUENCE, expert.severity.CHAT),
     health    = ProtoExpert.new("tmns.expert.health", "DataSource reports an error / time not locked",
                     expert.group.SEQUENCE, expert.severity.NOTE),
 }
@@ -2071,6 +2077,23 @@ local function dissect_tmns_message(tvb, pinfo, tree)
     tt:add(ft.mtime_s, tvb(16, 4)); tt:add(ft.mtime_ns, tvb(20, 4))
     if bits(flags, 1, 2) ~= 0 then h:add_proto_expert_info(ext.health) end
 
+    -- End of data (Chapter 24 EndOfDataFlag; Chapter 26 section 26.4.2.2).
+    -- The standalone "End of Data Indicator" a source sends before closing an
+    -- RTSPDataChannel is exactly:
+    --   MessageFlags 0x0001 (only EndOfDataFlag), MDID 0, sequence 0,
+    --   MessageLength 24, MessageTimestamp 0, no option words, no packages.
+    -- A source may instead set EndOfDataFlag on its last real message.
+    local is_eod_indicator = (flags == 0x0001 and mdid == 0 and mdsn == 0 and mlen == 24
+                              and tsec == 0 and tns == 0 and owc == 0)
+    if bits(flags, 0, 1) == 1 then
+        if is_eod_indicator then
+            t:set_text("IRIG 106 TmNS End of Data Indicator (Chapter 26)")
+            h:add_proto_expert_info(ext.eod, "End of Data Indicator: source is about to close the data channel")
+        else
+            h:add_proto_expert_info(ext.eod, "EndOfDataFlag set: last message of this delivery")
+        end
+    end
+
     local o = 24
     if owc > 0 and 24 + owc * 4 <= present then
         local at = h:add(ft.adf, tvb(24, owc * 4))
@@ -2127,7 +2150,12 @@ local function dissect_tmns_message(tvb, pinfo, tree)
         -- Otherwise (fragment, or MDL-defined headers): payload left raw.
     end
 
-    pinfo.cols.info:append(string.format("%sMDID=0x%08X Seq=%d Len=%d %s%s%s%s ",
+    if is_eod_indicator then
+        pinfo.cols.info:append("End of Data Indicator ")
+        return present
+    end
+    pinfo.cols.info:append(string.format("%s%sMDID=0x%08X Seq=%d Len=%d %s%s%s%s ",
+        bits(flags, 0, 1) == 1 and "[End of Data] " or "",
         a24 and "[App 24-A] " or "", mdid, mdsn, mlen,
         frag ~= 0 and ("[" .. TMNS_FRAG[frag] .. "] ") or "",
         npk > 0 and (npk .. " pkg ") or "",
@@ -2356,6 +2384,26 @@ end
 --   Transport header example:
 --     Transport: RTP/AVP;unicast;client_port=5000-5001;server_port=6000-6001;ssrc=1234ABCD
 --
+-- IRIG-106 CHAPTER 26 (TmNSDataMessage Transfer Protocol) uses RTSP 1.0 as the
+-- RTSPControlChannel for request-defined delivery of TmNSDataMessages:
+--   * sink = RTSP client, source = RTSP server, default port 55554 (or the
+--     MDL ListeningPort)
+--   * required methods OPTIONS, SETUP, PLAY, PAUSE, TEARDOWN
+--   * URL  rtsp://host[:port]/TmNS/1.0/[list/][destIP[:port]/][-l|-p/][-o|-c/]...
+--   * Transport: TMNS/TMNSP/TCP or TMNS/TMNSP/UDP ; unicast|multicast ;
+--     destination= ; ttl= ; client_port=
+--     NOTE: unlike RFC 2326, TCP here means a SEPARATE TCP data socket (the
+--     RTSPDataChannel) that the source opens to the sink's client_port; data
+--     is NOT interleaved on the control connection.
+--   * Range: ptp-clock=<start|now|TmNStimestamp>-[<end|now|TmNStimestamp>]
+--   * Speed / Bandwidth headers control the delivery rate
+--   * End of data is signalled IN THE DATA CHANNEL, not by an RTSP message:
+--     an "End of Data Indicator" TmNSDataMessage (MessageFlags = 0x0001,
+--     MDID 0, sequence 0, length 24, timestamp 0, no packages), or the
+--     EndOfDataFlag set on the last real message. See the TmNS decoder.
+-- When a SETUP uses the TMNS/TMNSP profile, the data channel port is bound
+-- to the TmNS decoder automatically (TCP or UDP), whatever the media pref.
+--
 -- Filter prefix is "rtsplua" so it never collides with the built-in "rtsp".
 
 local p_rtsp = Proto("rtsplua", "RTSP (IRIG-106 plugin)")
@@ -2391,7 +2439,7 @@ local RTSP_STATUS = {
 -- What to do with UDP ports announced in SETUP replies.
 local MEDIA_NONE, MEDIA_RTP, MEDIA_CH10, MEDIA_TMNS = 0, 1, 2, 3
 
-p_rtsp.prefs.tcp_ports = Pref.range("RTSP TCP ports", "554,8554",
+p_rtsp.prefs.tcp_ports = Pref.range("RTSP TCP ports", "554,8554,55554",
     "TCP ports decoded by this RTSP dissector. NOTE: this takes the ports over from " ..
     "Wireshark's built-in RTSP dissector; clear the field to leave them to it.", 65535)
 p_rtsp.prefs.heuristic = Pref.bool("Enable TCP heuristic", true,
@@ -2504,6 +2552,30 @@ local function bind_ports(spec, tree, range)
     end
     bind(a, d1, label)
     if b and d2 then bind(b, d2, "RTCP") end
+end
+
+-- Chapter 26: bind the RTSPDataChannel port(s) of a TMNS/TMNSP transport to
+-- the TmNS decoder. lower = "TCP" -> TCP data socket (back-to-back messages),
+-- otherwise UDP datagrams (one message each).
+local function bind_tmns_ports(spec, lower, tree, range, do_register)
+    if not spec then return end
+    local a, b = spec:match("^(%d+)%-?(%d*)$")
+    local ports = { tonumber(a), tonumber(b) }
+    local tcp = (lower == "TCP")
+    local tbl = DissectorTable.get(tcp and "tcp.port" or "udp.port")
+    local d   = tcp and p_tmns_tcp or p_tmns
+    for _, port in ipairs(ports) do
+        if port and port > 0 and port < 65536 then
+            local key = port .. "/" .. (tcp and "tmns-tcp" or "tmns-udp")
+            if do_register and not rtsp_bound_set[key] then
+                tbl:add(port, d)
+                rtsp_bound[#rtsp_bound + 1] = { tbl, port, d }
+                rtsp_bound_set[key] = true
+            end
+            tree:add(frs.bound, range, string.format("%s %d -> TmNS RTSPDataChannel (Chapter 26)",
+                tcp and "TCP" or "UDP", port)):set_generated()
+        end
+    end
 end
 
 -- Parse one Transport header value into the tree; returns list of spec tables.
@@ -2690,13 +2762,36 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
         end
     end
 
+    -- Chapter 26 TMNS/TMNSP transports: bind the data channel to TmNS. Done
+    -- for the SETUP request too, because with TCP the sink announces the port
+    -- it listens on (client_port) and the source connects to it.
+    local setup_ok = specs and ((is_req and method == "SETUP") or
+        (not is_req and status and status >= 200 and status < 300 and (method == "SETUP" or method == nil)))
+    if setup_ok then
+        for _, sp in ipairs(specs) do
+            local prof = (sp.profile or ""):upper()
+            local lower = prof:match("^TMNS/TMNSP/(%u+)")
+            if prof:match("^TMNS/TMNSP") then
+                sp.tmns = true
+                local p = sp.params
+                for _, k in ipairs({ "client_port", "server_port", "port" }) do
+                    if type(p[k]) == "string" then
+                        bind_tmns_ports(p[k], lower or "UDP", specs.tree, specs.range, not pinfo.visited)
+                    end
+                end
+            end
+        end
+    end
+
     -- A successful SETUP reply fixes the transport: bind media ports and
     -- remember interleaved channel numbers for this TCP stream.
     if specs and not is_req and status and status >= 200 and status < 300
        and (method == "SETUP" or method == nil) then
         for _, sp in ipairs(specs) do
             local p = sp.params
-            if type(p.interleaved) == "string" then
+            if sp.tmns then
+                -- already handled above (Chapter 26 data channel)
+            elseif type(p.interleaved) == "string" then
                 local a, b = p.interleaved:match("^(%d+)%-?(%d*)$")
                 if a then
                     rtsp_il[stream .. ":" .. a] = "rtp"
