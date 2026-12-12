@@ -32,7 +32,8 @@
          * Optional: package payloads that carry Chapter 11 packets are
            decoded with the Chapter 11 dissector (Ch11-to-TmNS gateways)
          * Over UDP (one message per datagram, Chapter 26) and TCP
-           (back-to-back messages, e.g. LTC delivery)
+           (back-to-back messages, e.g. LTC delivery); TCP streams resync
+           if the capture starts mid-message
          * RF Network Messages (RFNM, Chapter 24.3) via "Decode As"
          * End of Data Indicator (Chapter 26) and EndOfDataFlag called out
     5. RTSP (RFC 2326 / 7826) control sessions used to set up media streams
@@ -92,7 +93,13 @@
   HOW TRAFFIC GETS MATCHED
   ------------------------
     * Heuristics (enabled by default) recognise Ch10-over-UDP and TmNS-over-UDP
-      on ANY port by validating sync patterns, checksums and lengths.
+      on ANY port by validating sync patterns, checksums and lengths, TmNS
+      over TCP (a Chapter 26 data channel) on any unclaimed TCP port, and
+      RTSP on any unclaimed TCP port.
+    * RTSP on TCP 554, 8554, 55554 (pref "RTSP TCP ports"). Ports removed
+      from that pref go back to Wireshark's built-in RTSP dissector.
+    * Media / data-channel ports negotiated in an RTSP SETUP are bound
+      automatically (TmNS for TMNS/TMNSP transports).
     * TCP port 10620 is registered for Ch10 TCP streaming.
     * Fixed ports can be set in Edit > Preferences > Protocols > IRIG106_CH10UDP
       / TMNS, or use right-click > Decode As... (UDP/TCP port) for any stream.
@@ -119,9 +126,13 @@
     rtsplua.status >= 400                 RTSP error replies
     rtsplua.transport.client_port         negotiated client media ports
     rtsplua.time > 0.5                    slow RTSP replies
+    rtsplua.tmns                          Chapter 26 TmNS control messages
+    rtsplua.media_bound                   SETUPs that bound a data/media port
+    tmns.expert.resync                    TmNS TCP stream lost/regained sync
 
-  TESTED WITH: Wireshark/TShark 4.2 (Lua 5.2). Uses only APIs available
-  since Wireshark 3.6. No external Lua modules are needed (bit fields are
+  TESTED WITH: Wireshark/TShark 4.2 (Lua 5.2); syntax checked with Lua 5.4,
+  the Lua used by Wireshark 4.4 and later. Uses only APIs available since
+  Wireshark 3.6. No external Lua modules are needed (bit fields are
   extracted with plain arithmetic, so this works on Lua 5.1 through 5.4).
 
   LIMITATIONS / NOTES
@@ -142,7 +153,7 @@
 -- Plugin metadata shown in Help > About Wireshark > Plugins
 if set_plugin_info then
     set_plugin_info({
-        version     = "1.0.0",
+        version     = "1.1.0",
         description = "IRIG-106 Chapter 10/11 (incl. PCM) and TmNS (Chapter 24) dissectors",
         author      = "",
         repository  = "",
@@ -158,8 +169,11 @@ end
 --   lo    : position of the least significant bit of the field (0 = LSB)
 --   width : number of bits in the field
 -- Example: bits(0x0000C000, 14, 2) == 3
+-- The outer math.floor keeps the result an integer on Lua 5.3+/5.4 (used by
+-- current Wireshark releases), where "%" with a float operand returns a float
+-- that would print as "3.0" if ever converted to text.
 local function bits(v, lo, width)
-    return math.floor(v / 2 ^ lo) % 2 ^ width
+    return math.floor(math.floor(v / 2 ^ lo) % 2 ^ width)
 end
 
 -- Round n up to the next multiple of a (used for 16/32-bit alignment fill).
@@ -380,6 +394,9 @@ p_tmns.prefs.tcp_port  = Pref.uint("TmNS TCP port", 0,
     "Fixed TCP port carrying back-to-back TmNSDataMessages (0 = Decode As only)")
 p_tmns.prefs.heuristic = Pref.bool("Enable UDP heuristic", true,
     "Detect TmNSDataMessages on any UDP port (checks version, type, reserved bits, length)")
+p_tmns.prefs.tcp_heuristic = Pref.bool("Enable TCP heuristic", true,
+    "Detect a TmNS TCP data channel (Chapter 26 RTSPDataChannel) on any TCP port, so it " ..
+    "is decoded even when the RTSP SETUP that negotiated it is not in the capture")
 p_tmns.prefs.a24_len_mode = Pref.enum("Appendix 24-A PackageLength meaning", 0,
     "Appendix 24-A maps the Chapter 11 Data Length into PackageLength. Choose whether " ..
     "PackageLength counts the 12-byte PackageHeader (standard Chapter 24 rule) or only " ..
@@ -683,6 +700,7 @@ local ft = {
     ppayload = ProtoField.bytes ("tmns.pkg.payload", "PackagePayload"),
     ppad     = ProtoField.bytes ("tmns.pkg.pad", "Padding"),
     trailing = ProtoField.bytes ("tmns.trailing", "Message padding / trailing bytes"),
+    unsynced = ProtoField.bytes ("tmns.unsynced", "Data before the next TmNSMessageHeader (stream out of sync)"),
     -- Appendix 24-A (MessageType 1): Chapter 11 fields carried in TmNS fields
     a_mdid_usr = ProtoField.uint32("tmns.a24.mdid_user", "MDID user-defined bits", base.HEX, nil, 0xFFFF0000),
     a_chan     = ProtoField.uint32("tmns.a24.chan_id", "Chapter 11 Channel ID", base.DEC, nil, 0x0000FFFF),
@@ -749,6 +767,8 @@ local ext = {
                     expert.group.SEQUENCE, expert.severity.CHAT),
     health    = ProtoExpert.new("tmns.expert.health", "DataSource reports an error / time not locked",
                     expert.group.SEQUENCE, expert.severity.NOTE),
+    resync    = ProtoExpert.new("tmns.expert.resync", "TCP stream out of sync: bytes skipped to the next message header",
+                    expert.group.SEQUENCE, expert.severity.WARN),
 }
 p_tmns.experts = ext
 
@@ -2175,30 +2195,110 @@ function p_tmns.dissector(tvb, pinfo, tree)
     return tvb:len()
 end
 
--- TCP: back-to-back messages; MessageLength (offset 12, BE) frames them.
-local p_tmns_tcp = Proto("tmns_tcp", "IRIG 106 TmNS over TCP")
-local function tmns_pdu_len(tvb, pinfo, offset) return tvb(offset + 12, 4):uint() end
-local function tmns_pdu(tvb, pinfo, tree) dissect_tmns_message(tvb, pinfo, tree) return tvb:len() end
-function p_tmns_tcp.dissector(tvb, pinfo, tree)
-    pinfo.cols.info = ""
-    dissect_tcp_pdus(tvb, tree, 16, tmns_pdu_len, tmns_pdu, true)
-    return tvb:len()
+-- Upper bound on a believable MessageLength when framing a TCP stream. The
+-- field is 32 bits, but a corrupt value must not make TCP buffer gigabytes.
+local TMNS_TCP_MAX_LEN = 16 * 1024 * 1024
+
+-- Does a plausible TmNSMessageHeader start at off? Checks MessageVersion 1,
+-- a defined MessageType, the reserved nibble and reserved flag bits, and a
+-- MessageLength that is a multiple of 4 and covers the header and options.
+local function tmns_header_ok(tvb, off, max_len)
+    if tvb:len() - off < 24 then return false end
+    local w0 = tvb(off, 4):uint()
+    if bits(w0, 28, 4) ~= 1 then return false end
+    if bits(w0, 20, 4) ~= 0 then return false end
+    if bits(w0, 16, 4) > 1 then return false end
+    if bits(w0, 8, 8) ~= 0 then return false end
+    local mlen = tvb(off + 12, 4):uint()
+    if mlen < 24 or mlen % 4 ~= 0 or mlen > (max_len or TMNS_TCP_MAX_LEN) then return false end
+    return 24 + bits(w0, 24, 4) * 4 <= mlen
 end
 
--- UDP heuristic for TmNS: version 1, known MessageType, reserved nibble 0,
--- reserved flag bits 0, and MessageLength equal to the datagram length.
+-- Could the fewer than 24 bytes left at off be the start of a header?
+local function tmns_header_prefix_ok(tvb, off)
+    local n = tvb:len() - off
+    if n < 1 or bits(tvb(off, 1):uint(), 4, 4) ~= 1 then return false end
+    if n >= 2 and tvb(off + 1, 1):uint() > 1 then return false end
+    if n >= 3 and tvb(off + 2, 1):uint() ~= 0 then return false end
+    return true
+end
+
+-- TCP: back-to-back messages; MessageLength (offset 12, BE) frames them.
+-- Framing is done here rather than with dissect_tcp_pdus() so the stream can
+-- resynchronise: if the capture starts in the middle of a message (or bytes
+-- were lost), dissect_tcp_pdus would read a garbage length and swallow the
+-- rest of the connection as "TCP segment of a reassembled PDU".
+local p_tmns_tcp = Proto("tmns_tcp", "IRIG 106 TmNS over TCP")
+
+function p_tmns_tcp.dissector(tvb, pinfo, tree)
+    local len = tvb:len()
+    if len == 0 then return 0 end
+    pinfo.cols.protocol = "TmNS"
+    pinfo.cols.info = ""
+    local off = 0
+    while off < len do
+        local rem = len - off
+        if rem < 24 and tmns_header_prefix_ok(tvb, off) then
+            pinfo.desegment_offset, pinfo.desegment_len = off, DESEGMENT_ONE_MORE_SEGMENT
+            return len
+        elseif tmns_header_ok(tvb, off) then
+            local mlen = tvb(off + 12, 4):uint()
+            if rem < mlen then
+                pinfo.desegment_offset, pinfo.desegment_len = off, mlen - rem
+                return len
+            end
+            dissect_tmns_message(tvb(off, mlen):tvb(), pinfo, tree)
+            off = off + mlen
+        else
+            -- Out of sync: look for the next header that is either followed by
+            -- another header, or runs to / past the end of the data we have.
+            local nxt
+            for o = off + 1, len - 1 do
+                if tmns_header_ok(tvb, o) then
+                    local e = o + tvb(o + 12, 4):uint()
+                    if e >= len or tmns_header_ok(tvb, e) or tmns_header_prefix_ok(tvb, e) then
+                        nxt = o
+                        break
+                    end
+                elseif len - o < 24 and tmns_header_prefix_ok(tvb, o) then
+                    nxt = o
+                    break
+                end
+            end
+            local skip = (nxt or len) - off
+            local t = tree:add(p_tmns_tcp, tvb(off, skip))
+            t:set_text(string.format("IRIG 106 TmNS over TCP: %d bytes before the next message header", skip))
+            t:add(ft.unsynced, tvb(off, skip))
+            t:add_proto_expert_info(ext.resync, string.format("%d bytes skipped to resynchronise", skip))
+            pinfo.cols.info:append(string.format("[%d bytes out of sync] ", skip))
+            off = off + skip
+        end
+    end
+    return len
+end
+
+-- UDP heuristic for TmNS: a plausible header whose MessageLength equals the
+-- datagram length (Chapter 26 sends one message per datagram).
 local function tmns_heuristic(tvb, pinfo, tree)
     if not p_tmns.prefs.heuristic or tvb:len() < 24 then return false end
-    local w0 = tvb(0, 4):uint()
-    if bits(w0, 28, 4) ~= 1 then return false end
-    if bits(w0, 16, 4) > 1 then return false end
-    if bits(w0, 20, 4) ~= 0 then return false end
-    if bits(w0, 8, 8) ~= 0 then return false end
-    local mlen = tvb(12, 4):uint()
-    if mlen ~= tvb:len() or mlen % 4 ~= 0 then return false end
-    if 24 + bits(w0, 24, 4) * 4 > mlen then return false end
+    if not tmns_header_ok(tvb, 0, tvb:len()) or tvb(12, 4):uint() ~= tvb:len() then return false end
     pinfo.conversation = p_tmns
     p_tmns.dissector(tvb, pinfo, tree)
+    return true
+end
+
+-- TCP heuristic for a TmNS data channel (Chapter 26 TMNS/TMNSP/TCP). Only
+-- consulted for TCP payloads that no port claimed. Needs a plausible header
+-- at the start of the segment, and if the segment holds more than that one
+-- message, a plausible header right after it as well.
+local function tmns_tcp_heuristic(tvb, pinfo, tree)
+    if not p_tmns.prefs.tcp_heuristic or not tmns_header_ok(tvb, 0) then return false end
+    local mlen = tvb(12, 4):uint()
+    if mlen < tvb:len() and not (tmns_header_ok(tvb, mlen) or tmns_header_prefix_ok(tvb, mlen)) then
+        return false
+    end
+    pinfo.conversation = p_tmns_tcp
+    p_tmns_tcp.dissector(tvb, pinfo, tree)
     return true
 end
 
@@ -2487,6 +2587,7 @@ local frs = {
     req_meth  = ProtoField.string("rtsplua.request_method", "Request method"),
     rtime     = ProtoField.double("rtsplua.time", "Response time (s, us resolution)"),
     bound     = ProtoField.string("rtsplua.media_bound", "Media port bound"),
+    tmns      = ProtoField.bool  ("rtsplua.tmns", "Chapter 26 TmNS control message"),
     il        = ProtoField.bytes ("rtsplua.interleaved", "Interleaved frame"),
     il_chan   = ProtoField.uint8 ("rtsplua.interleaved.channel", "Channel", base.DEC),
     il_len    = ProtoField.uint16("rtsplua.interleaved.length", "Length", base.DEC),
@@ -2508,8 +2609,8 @@ p_rtsp.experts = exr
 local f_tcp_stream = Field.new("tcp.stream")
 
 -- State rebuilt on every (re)dissection pass (see p_rtsp.init):
-local rtsp_reqs  = {}   -- "stream:cseq" -> { frame=, method=, ts= }  (latest request)
-local rtsp_match = {}   -- "frame:cseq"  -> { other=frame, method=, dt=, is_req= }
+local rtsp_reqs  = {}   -- "stream:requester:cseq" -> { frame=, method=, ts=, tmns= } (latest request)
+local rtsp_match = {}   -- "frame:cseq"  -> { other=frame, method=, dt=, is_req=, tmns= }
 local rtsp_il    = {}   -- "stream:chan" -> "rtp" | "rtcp"            (from Transport)
 local rtsp_bound = {}   -- { {table, port, dissector}, ... }          (to undo on init)
 local rtsp_bound_set = {}
@@ -2678,7 +2779,7 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
 
     local first = lines[1]
     local frange = tvb(first.off, first.len)
-    local is_req, method, status, info
+    local is_req, method, status, info, is_tmns
     local ver, code, reason = first.text:match("^(RTSP/%d%.%d) (%d%d%d) ?(.*)$")
     if ver then
         status = tonumber(code)
@@ -2695,6 +2796,8 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
             return "RTSP ?"
         end
         is_req, method = true, m
+        -- Chapter 26 request URLs are rtsp://host[:port]/TmNS/1.0/...
+        is_tmns = uri:lower():find("/tmns/", 1, true) ~= nil
         local rt = mt:add(frs.req_line, frange, first.text)
         rt:add(frs.method, frange, m); rt:add(frs.uri, frange, uri); rt:add(frs.version, frange, v)
         info = m .. " " .. uri
@@ -2737,14 +2840,19 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
     if cseq then
         local fkey = pinfo.number .. ":" .. cseq
         if not pinfo.visited then
-            local skey = stream .. ":" .. cseq
+            -- Each side numbers its own requests (a server may send
+            -- GET_PARAMETER, ANNOUNCE, PLAY_NOTIFY ... to the client), so key
+            -- by who sent the request: a response travels the other way.
             if is_req then
-                rtsp_reqs[skey] = { frame = pinfo.number, method = method, ts = pinfo.abs_ts }
+                local skey = stream .. ":" .. tostring(pinfo.src) .. ":" .. pinfo.src_port .. ":" .. cseq
+                rtsp_reqs[skey] = { frame = pinfo.number, method = method, ts = pinfo.abs_ts, tmns = is_tmns }
             else
+                local skey = stream .. ":" .. tostring(pinfo.dst) .. ":" .. pinfo.dst_port .. ":" .. cseq
                 local rq = rtsp_reqs[skey]
                 if rq then
-                    rtsp_match[fkey] = { other = rq.frame, method = rq.method, dt = math.floor((pinfo.abs_ts - rq.ts) * 1e6 + 0.5) / 1e6, is_req = false }
+                    rtsp_match[fkey] = { other = rq.frame, method = rq.method, dt = math.floor((pinfo.abs_ts - rq.ts) * 1e6 + 0.5) / 1e6, is_req = false, tmns = rq.tmns }
                     rtsp_match[rq.frame .. ":" .. cseq] = { other = pinfo.number, method = rq.method, is_req = true }
+                    rtsp_reqs[skey] = nil   -- answered; a stray duplicate reply is reported unmatched
                 end
             end
         end
@@ -2756,6 +2864,7 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
             mt:add(frs.req_meth, tvb(off, 0), mi.method):set_generated()
             mt:add(frs.rtime, tvb(off, 0), mi.dt):set_generated()
             method = mi.method
+            is_tmns = is_tmns or mi.tmns
             info = info .. " (" .. mi.method .. ")"
         elseif not is_req then
             mt:add_proto_expert_info(exr.no_resp)
@@ -2772,7 +2881,7 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
             local prof = (sp.profile or ""):upper()
             local lower = prof:match("^TMNS/TMNSP/(%u+)")
             if prof:match("^TMNS/TMNSP") then
-                sp.tmns = true
+                sp.tmns, is_tmns = true, true
                 local p = sp.params
                 for _, k in ipairs({ "client_port", "server_port", "port" }) do
                     if type(p[k]) == "string" then
@@ -2804,6 +2913,14 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
             end
         end
     end
+
+    -- Any TMNS/TMNSP transport (not only in SETUP) also marks Chapter 26.
+    if specs and not is_tmns then
+        for _, sp in ipairs(specs) do
+            if (sp.profile or ""):upper():match("^TMNS/TMNSP") then is_tmns = true end
+        end
+    end
+    if is_tmns then mt:add(frs.tmns, tvb(off, 0), true):set_generated() end
 
     -- Body.
     if blen > 0 then
@@ -2913,9 +3030,17 @@ local function apply_ports()
 end
 -- RTSP: a port range preference. Parse "554,8554,9000-9002" ourselves so we
 -- can remove exactly what we added when the preference changes.
+-- Ports Wireshark's built-in RTSP dissector registers for itself. Adding ours
+-- replaces it there; a port taken out of our preference is handed back to it.
+local BUILTIN_RTSP_PORTS = { [554] = true, [8554] = true, [7236] = true }
 local rtsp_ports_reg = {}
 local function apply_rtsp_ports()
-    for _, port in ipairs(rtsp_ports_reg) do tcp_table:remove(port, p_rtsp) end
+    local ok, builtin = pcall(Dissector.get, "rtsp")
+    if not ok then builtin = nil end
+    for _, port in ipairs(rtsp_ports_reg) do
+        tcp_table:remove(port, p_rtsp)
+        if builtin and BUILTIN_RTSP_PORTS[port] then tcp_table:add(port, builtin) end
+    end
     rtsp_ports_reg = {}
     for item in tostring(p_rtsp.prefs.tcp_ports or ""):gmatch("[^,%s]+") do
         local a, b = item:match("^(%d+)%-(%d+)$")
@@ -2951,6 +3076,7 @@ tcp_table:add_for_decode_as(p_rtsp)
 p_tmns:register_heuristic("udp", tmns_heuristic)
 p_udp:register_heuristic("udp", ch10udp_heuristic)
 p_rtsp:register_heuristic("tcp", rtsp_heuristic)
+p_tmns_tcp:register_heuristic("tcp", tmns_tcp_heuristic)
 
 -- Link-layer registration for frames produced by the .ch10 file reader.
 if WTAP_ENCAP then
