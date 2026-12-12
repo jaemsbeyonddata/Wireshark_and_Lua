@@ -52,7 +52,10 @@
          * UDP ports negotiated in SETUP replies are bound automatically to
            RTP/RTCP, Chapter 10 UDP or TmNS (preference)
          * Chapter 26 RTSPControlChannel: TMNS/TMNSP transports bind the
-           RTSPDataChannel (separate TCP socket or UDP) to the TmNS decoder
+           RTSPDataChannel (separate TCP socket or UDP) to the TmNS decoder;
+           TmNS_Request_Defined_URI (MDID/PDID/MeasID lists, destination,
+           live/playback, timestamps, DSCP), ptp-clock Range times, Speed and
+           Bandwidth are decoded into fields
          * Default TCP ports 554, 8554, 55554 plus a heuristic on any TCP port
     6. A file reader so Wireshark can open raw .ch10 / .c10 recordings
        directly (File > Open). Each Chapter 11 packet becomes one frame.
@@ -137,6 +140,10 @@
     rtsplua.transport.client_port         negotiated client media ports
     rtsplua.time > 0.5                    slow RTSP replies
     rtsplua.tmns                          Chapter 26 TmNS control messages
+    rtsplua.tmns.mdid == 7                requests naming MDID 7 in the URI
+    rtsplua.tmns.playback contains "-p"   playback requests
+    rtsplua.range.start                   PLAYs with a ptp-clock start time
+    rtsplua.expert.unknown_method         non-standard RTSP methods
     rtsplua.media_bound                   SETUPs that bound a data/media port
     tmns.expert.resync                    TmNS TCP stream lost/regained sync
 
@@ -2598,6 +2605,28 @@ local frs = {
     rtime     = ProtoField.double("rtsplua.time", "Response time (s, us resolution)"),
     bound     = ProtoField.string("rtsplua.media_bound", "Media port bound"),
     tmns      = ProtoField.bool  ("rtsplua.tmns", "Chapter 26 TmNS control message"),
+    -- TmNS_Request_Defined_URI (Ch.26 26.4.1.4)
+    u_tree    = ProtoField.string("rtsplua.tmns.uri", "TmNS request URI"),
+    u_ver     = ProtoField.string("rtsplua.tmns.version", "TmNS version"),
+    u_mdid    = ProtoField.uint32("rtsplua.tmns.mdid", "Requested MDID", base.HEX_DEC),
+    u_mdid_r  = ProtoField.string("rtsplua.tmns.mdid_range", "Requested MDID range"),
+    u_pdid    = ProtoField.uint32("rtsplua.tmns.pdid", "Requested PDID", base.HEX_DEC),
+    u_pdid_r  = ProtoField.string("rtsplua.tmns.pdid_range", "Requested PDID range"),
+    u_meas    = ProtoField.uint32("rtsplua.tmns.measid", "Requested MeasurementID", base.HEX_DEC),
+    u_meas_r  = ProtoField.string("rtsplua.tmns.measid_range", "Requested MeasurementID range"),
+    u_dmdid   = ProtoField.uint32("rtsplua.tmns.delivery_mdid", "Delivery MDID", base.HEX_DEC),
+    u_dpdid   = ProtoField.uint32("rtsplua.tmns.delivery_pdid", "Delivery PDID", base.HEX_DEC),
+    u_dest    = ProtoField.string("rtsplua.tmns.dest", "Delivery destination"),
+    u_play    = ProtoField.string("rtsplua.tmns.playback", "Live / playback"),
+    u_time    = ProtoField.string("rtsplua.tmns.timestamps", "Timestamps"),
+    u_dscp    = ProtoField.uint8 ("rtsplua.tmns.dscp", "Delivery DSCP", base.DEC),
+    u_other   = ProtoField.string("rtsplua.tmns.uri_part", "Unrecognised URI part"),
+    -- Range: ptp-clock=<start>-<end> (Ch.26), Speed / Bandwidth (PLAY)
+    r_start   = ProtoField.absolute_time("rtsplua.range.start", "Range start (PTP, shown as-is)", base.UTC),
+    r_end     = ProtoField.absolute_time("rtsplua.range.end", "Range end (PTP, shown as-is)", base.UTC),
+    r_token   = ProtoField.string("rtsplua.range.token", "Range keyword"),
+    speed     = ProtoField.double("rtsplua.speed", "Speed"),
+    bandwidth = ProtoField.uint64("rtsplua.bandwidth", "Bandwidth (bits/s)", base.DEC),
     il        = ProtoField.bytes ("rtsplua.interleaved", "Interleaved frame"),
     il_chan   = ProtoField.uint8 ("rtsplua.interleaved.channel", "Channel", base.DEC),
     il_len    = ProtoField.uint16("rtsplua.interleaved.length", "Length", base.DEC),
@@ -2612,6 +2641,10 @@ local exr = {
                     expert.group.PROTOCOL, expert.severity.WARN),
     no_resp    = ProtoExpert.new("rtsplua.expert.unmatched", "RTSP response without a matching request in capture",
                     expert.group.SEQUENCE, expert.severity.NOTE),
+    unk_method = ProtoExpert.new("rtsplua.expert.unknown_method", "Method not defined by RFC 2326 / RFC 7826",
+                    expert.group.PROTOCOL, expert.severity.NOTE),
+    speed_bw   = ProtoExpert.new("rtsplua.expert.speed_bandwidth", "Speed and Bandwidth in one request (mutually exclusive, Ch.26 26.4.1.3)",
+                    expert.group.PROTOCOL, expert.severity.WARN),
 }
 p_rtsp.experts = exr
 
@@ -2726,6 +2759,88 @@ local function parse_transport(tree, range, value)
     return specs
 end
 
+-- Chapter 26 TmNS_Request_Defined_URI (section 26.4.1.4):
+--   rtsp://host[:port]/TmNS/<version>/[<TmNSlist>/][<destIP>[:<port>]/][-l|-p/][-o|-c/][//<DSCP>]
+-- TmNSlist tokens: &MDID  @PDID  #MeasurementID  (each N or A-B)
+--                  >deliveryMDID  <deliveryPDID
+-- A request with no TmNSlist asks for every MDID.
+local TMNS_LIST = {
+    ["&"] = { "u_mdid", "u_mdid_r", "MDID" }, ["@"] = { "u_pdid", "u_pdid_r", "PDID" },
+    ["#"] = { "u_meas", "u_meas_r", "MeasID" },
+    [">"] = { "u_dmdid", nil, "delivery MDID" }, ["<"] = { "u_dpdid", nil, "delivery PDID" },
+}
+local function parse_tmns_uri(tree, range, uri)
+    local s, e = uri:lower():find("/tmns/", 1, true)
+    if not s then return end
+    local rest = uri:sub(e + 1)
+    local ut = tree:add(frs.u_tree, range, uri:sub(s + 1))
+    ut:set_text("TmNS request URI (Chapter 26): " .. uri:sub(s + 1))
+    local dscp
+    rest = rest:gsub("//(%d+)/?$", function(d) dscp = tonumber(d) return "" end)
+    local first, asked = true, {}
+    for seg in rest:gmatch("[^/]+") do
+        if first then
+            ut:add(frs.u_ver, range, seg)
+            first = false
+        elseif seg:match("^[&@#><]") then
+            for sym, val in seg:gmatch("([&@#><])([^&@#><]*)") do
+                local spec = TMNS_LIST[sym]
+                local a, b = val:match("^(%w+)%-(%w+)$")
+                if a and spec[2] and tonumber(a) and tonumber(b) then
+                    ut:add(frs[spec[2]], range, val)
+                    asked[#asked + 1] = spec[3] .. " " .. val
+                elseif tonumber(val) and tonumber(val) < 2 ^ 32 then
+                    ut:add(frs[spec[1]], range, tonumber(val))
+                    asked[#asked + 1] = spec[3] .. " " .. val
+                else
+                    ut:add(frs.u_other, range, sym .. val)
+                end
+            end
+        elseif seg == "-l" or seg == "-p" then
+            ut:add(frs.u_play, range, seg == "-l" and "live (-l)" or "playback (-p)")
+        elseif seg == "-o" or seg == "-c" then
+            ut:add(frs.u_time, range, seg == "-o" and "original (-o)" or "current (-c)")
+        elseif seg:match("^%d+%.%d+%.%d+%.%d+:?%d*$") or seg:match("^%[[%x:]+%]:?%d*$") then
+            ut:add(frs.u_dest, range, seg)
+        else
+            ut:add(frs.u_other, range, seg)
+        end
+    end
+    if dscp then ut:add(frs.u_dscp, range, dscp) end
+    if #asked == 0 then ut:append_text(" [all MDIDs]") end
+end
+
+-- A Chapter 26 TmNS timestamp in a Range header is the 64-bit
+-- MessageTimestamp written in decimal: seconds << 32 | nanoseconds. That
+-- exceeds a double's 53 bits, so split it into 32-bit halves exactly.
+local function ptp_decimal_to_nstime(str)
+    if #str > 20 then return nil end
+    local hi, lo = 0, 0
+    for i = 1, #str do
+        lo = lo * 10 + (str:byte(i) - 48)
+        local carry = math.floor(lo / 2 ^ 32)
+        lo = lo - carry * 2 ^ 32
+        hi = hi * 10 + carry
+    end
+    if hi >= 2 ^ 32 then return nil end
+    return NSTime(math.floor(hi), math.floor(lo))
+end
+
+-- Range header. Only ptp-clock (Chapter 26) is decoded further; npt/clock/smpte
+-- ranges (RFC 2326) stay as text.
+local function parse_range(tree, range, value)
+    local a, b = value:match("^%s*ptp%-clock%s*=%s*(%w*)%s*%-%s*(%w*)")
+    if not a then return end
+    for i, tok in ipairs({ a, b }) do
+        if tok:match("^%d+$") then
+            local t = ptp_decimal_to_nstime(tok)
+            if t then tree:add(i == 1 and frs.r_start or frs.r_end, range, t) end
+        elseif tok ~= "" then
+            tree:add(frs.r_token, range, (i == 1 and "start: " or "end: ") .. tok)
+        end
+    end
+end
+
 -- Does the data at off look like the start of an RTSP message?
 -- Returns true for a complete, valid first line. If allow_partial is set
 -- (we are on an RTSP port, or continuing a stream), a first line that is cut
@@ -2740,7 +2855,9 @@ local function rtsp_looks_like(tvb, off, allow_partial)
     if complete then
         if line:match("^RTSP/%d%.%d %d%d%d") then return true end
         local m = line:match("^([%u_]+) %S+ RTSP/%d%.%d$")
-        return m ~= nil and RTSP_METHODS[m] == true
+        -- On a connection already known to be RTSP (allow_partial), accept
+        -- any method so unknown/extension requests and their replies decode.
+        return m ~= nil and (RTSP_METHODS[m] == true or allow_partial == true)
     end
     if not allow_partial then return false end
     if ("RTSP/"):sub(1, #line) == line:sub(1, 5) and #line >= 4 then return true end
@@ -2809,12 +2926,14 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
         -- Chapter 26 request URLs are rtsp://host[:port]/TmNS/1.0/...
         is_tmns = uri:lower():find("/tmns/", 1, true) ~= nil
         local rt = mt:add(frs.req_line, frange, first.text)
-        rt:add(frs.method, frange, m); rt:add(frs.uri, frange, uri); rt:add(frs.version, frange, v)
+        local mi_ = rt:add(frs.method, frange, m); rt:add(frs.uri, frange, uri); rt:add(frs.version, frange, v)
+        if not RTSP_METHODS[m] then mi_:add_proto_expert_info(exr.unk_method) end
+        if is_tmns then parse_tmns_uri(rt, frange, uri) end
         info = m .. " " .. uri
     end
 
     -- Headers.
-    local cseq, ctype, specs, session
+    local cseq, ctype, specs, session, has_speed, has_bw
     for i = 2, #lines do
         local L = lines[i]
         local r = tvb(L.off, L.len)
@@ -2833,7 +2952,14 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
                 ctype = value:lower(); ht:add(frs.ctype, r, value)
             elseif n == "content-length" and tonumber(value) then
                 ht:add(frs.clen, r, tonumber(value))
-            elseif n == "range" then ht:add(frs.range, r, value)
+            elseif n == "range" then
+                parse_range(ht:add(frs.range, r, value), r, value)
+            elseif n == "speed" then
+                has_speed = ht
+                if tonumber(value) then ht:add(frs.speed, r, tonumber(value)) end
+            elseif n == "bandwidth" then
+                has_bw = true
+                if value:match("^%d+$") and #value < 16 then ht:add(frs.bandwidth, r, UInt64(tonumber(value))) end
             elseif n == "rtp-info" then ht:add(frs.rtpinfo, r, value)
             elseif n == "public" or n == "allow" then
                 for pm in value:gmatch("[^,%s]+") do ht:add(frs.public, r, pm) end
@@ -2845,6 +2971,7 @@ local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
         end
     end
     if not cseq then mt:add_proto_expert_info(exr.no_cseq) end
+    if has_speed and has_bw and is_req then has_speed:add_proto_expert_info(exr.speed_bw) end
 
     -- Request/response matching (computed on the first pass, replayed later).
     if cseq then

@@ -12,7 +12,7 @@ that set up TmNS and media streams. It needs no external Lua modules.
 | Chapter 11 recorder data packets | `ch11` | Primary and secondary headers, checksums, and the payload decoders listed below |
 | TmNS data messages (Chapter 24) | `tmns` | Message header, ApplicationDefinedFields, packages, Appendix 24-A (Chapter 11 data types), End of Data indicator. Works over UDP and TCP, and TCP streams resync if a capture starts mid-message |
 | TmNS RF Network Messages (Chapter 24.3) | `tmns_rfnm` | Decode As only |
-| RTSP (RFC 2326 / 7826) | `rtsplua` | Headers, Transport parameters, request/response matching with response time, SDP bodies, interleaved `$` frames, Chapter 26 TMNS/TMNSP transports |
+| RTSP (RFC 2326 / 7826) | `rtsplua` | Headers, Transport parameters, request/response matching with response time, SDP bodies, interleaved `$` frames, Chapter 26 TMNS/TMNSP transports, request URI fields, `ptp-clock` Range times, Speed and Bandwidth |
 | `.ch10` / `.c10` files | `ch10file` | Open raw recordings with File > Open; each Chapter 11 packet becomes one frame |
 
 Chapter 11 payloads decoded in detail:
@@ -82,6 +82,9 @@ rtsplua.method == "SETUP"          RTSP SETUP requests
 rtsplua.status >= 400              RTSP error replies
 rtsplua.time > 0.5                 slow RTSP replies
 rtsplua.tmns                       Chapter 26 TmNS control messages
+rtsplua.tmns.mdid == 7             requests naming MDID 7 in the URI
+rtsplua.range.start                PLAYs with a ptp-clock start time
+rtsplua.expert.unknown_method      non-standard RTSP methods
 rtsplua.media_bound                SETUPs that bound a data or media port
 ```
 
@@ -101,8 +104,6 @@ those releases. It uses only APIs that have existed since Wireshark 3.6.
   boundaries are inferred (or fixed with a preference).
 - TmNS package payloads are defined by the MDL, so they are shown raw unless
   they carry a Chapter 11 packet.
-- Chapter 26 request URLs and `Range: ptp-clock=` values are shown as text,
-  not broken into separate fields.
 - Fields marked `VERIFY` in the source come from figures whose bit numbering
   is ambiguous in the published standard; check them against your copy if
   they matter to you.

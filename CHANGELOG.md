@@ -7,6 +7,22 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+### Added
+- Chapter 26 `TmNS_Request_Defined_URI` decoded into fields
+  (`rtsplua.tmns.*`): version, requested MDID / PDID / MeasurementID values
+  and ranges, delivery MDID and PDID, destination, live or playback,
+  original or current timestamps, and DSCP.
+- `Range: ptp-clock=` times decoded as absolute times (`rtsplua.range.start`,
+  `rtsplua.range.end`), exact to the nanosecond.
+- `rtsplua.speed` and `rtsplua.bandwidth` fields, with a warning when one
+  request carries both (Ch.26 26.4.1.3).
+
+### Fixed
+- Requests with a method the plugin did not know (for example a conformance
+  test's bogus method) were not decoded on an RTSP connection, so their
+  replies showed as unmatched. They now decode, with an
+  `rtsplua.expert.unknown_method` note.
+
 ## [1.1.0] - 2026-12-11
 
 ### Added
