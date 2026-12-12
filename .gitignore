@@ -1,0 +1,30 @@
+# Packet captures and recordings (often large, and may contain sensitive
+# telemetry). To commit a sample on purpose: git add -f samples/foo.pcapng
+*.pcap
+*.pcapng
+*.cap
+*.ch10
+*.c10
+*.tf10
+
+# Old copies of the dissector (history lives in git now)
+irig106.v*.lua
+*.lua.bak
+*.orig
+*.rej
+
+# Compiled Lua
+*.luac
+luac.out
+
+# Editors
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
