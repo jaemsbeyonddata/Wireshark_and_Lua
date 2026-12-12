@@ -7,6 +7,8 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-12
+
 ### Added
 - Chapter 26 `TmNS_Request_Defined_URI` decoded into fields
   (`rtsplua.tmns.*`): version, requested MDID / PDID / MeasurementID values
