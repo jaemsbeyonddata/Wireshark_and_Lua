@@ -1,5 +1,7 @@
 # IRIG-106 Wireshark Lua dissector
 
+[![Latest release](https://img.shields.io/github/v/release/jaemsbeyonddata/Wireshark_and_Lua)](https://github.com/jaemsbeyonddata/Wireshark_and_Lua/releases/latest)
+
 `irig106.lua` is a single-file Wireshark plugin for IRIG-106 telemetry traffic:
 Chapter 10/11 recorder data, TmNS (Chapters 24 and 26), and the RTSP sessions
 that set up TmNS and media streams. It needs no external Lua modules.
