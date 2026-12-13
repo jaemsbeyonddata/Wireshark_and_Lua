@@ -150,9 +150,8 @@
     rtsplua.media_bound                   SETUPs that bound a data/media port
     tmns.expert.resync                    TmNS TCP stream lost/regained sync
 
-  TESTED WITH: Wireshark/TShark 4.2 (Lua 5.2); syntax checked with Lua 5.4,
-  the Lua used by Wireshark 4.4 and later. Uses only APIs available since
-  Wireshark 3.6. No external Lua modules are needed (bit fields are
+  TESTED WITH: TShark 4.2.2 (Lua 5.2) and TShark 5.0.0 (Lua 5.4.6), with
+  identical results. Uses only APIs available since Wireshark 3.6. No external Lua modules are needed (bit fields are
   extracted with plain arithmetic, so this works on Lua 5.1 through 5.4).
 
   LIMITATIONS / NOTES
