@@ -3251,7 +3251,9 @@ function p_rtsp.dissector(tvb, pinfo, tree)
             break
         end
     end
-    if #infos > 0 then pinfo.cols.info = table.concat(infos, ", ") end
+    if #infos > 0 then
+        pinfo.cols.info = string.format("%d → %d  %s", ports.src, ports.dst, table.concat(infos, ", "))
+    end
     pinfo.cols.protocol = "RTSP"   -- interleaved payload dissectors may change it
     return len
 end

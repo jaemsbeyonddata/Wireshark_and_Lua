@@ -7,6 +7,10 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+### Changed
+- The Info column of RTSP messages starts with the source and destination
+  ports, as Wireshark's TCP rows do (`41000 → 554  OPTIONS rtsp://...`).
+
 ### Fixed
 - RTSP messages showed as "TmNS" when their TCP connection used a port that a
   Chapter 26 SETUP had bound to the TmNS decoder: a server using one port for
