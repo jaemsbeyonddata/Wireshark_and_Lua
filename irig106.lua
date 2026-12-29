@@ -2344,9 +2344,17 @@ end
 -- rest of the connection as "TCP segment of a reassembled PDU".
 local p_tmns_tcp = Proto("tmns_tcp", "IRIG 106 TmNS over TCP")
 
+-- Set by the RTSP section. A data port bound from a SETUP can also carry an RTSP
+-- control connection (the server may use one port for both, or a client may reuse
+-- the number later), so RTSP that arrives here is passed on. No TmNS header can be
+-- mistaken for it: a TmNS message starts with byte 0x1?, RTSP with a letter or '$'.
+local rtsp_takeover   -- function(tvb, pinfo, tree) -> bytes used, or nil if not RTSP
+
 function p_tmns_tcp.dissector(tvb, pinfo, tree)
     local len = tvb:len()
     if len == 0 then return 0 end
+    local used = rtsp_takeover(tvb, pinfo, tree)
+    if used then return used end
     pinfo.cols.protocol = "TmNS"
     pinfo.cols.info = ""
     local ports = get_ports(pinfo)
@@ -2758,9 +2766,14 @@ local rtsp_match = {}   -- "frame:cseq"  -> { other=frame, method=, dt=, is_req=
 local rtsp_il    = {}   -- "stream:chan" -> "rtp" | "rtcp"            (from Transport)
 local rtsp_bound = {}   -- { {table, port, dissector}, ... }          (to undo on init)
 local rtsp_bound_set = {}
+local rtsp_streams = {}  -- tcp.stream -> true once RTSP has been decoded on it
+local restore_ports      -- set in SECTION 14: re-adds the ports from the preferences
 
 function p_rtsp.init()
     for _, b in ipairs(rtsp_bound) do pcall(function() b[1]:remove(b[2], b[3]) end) end
+    -- A binding may have replaced a preference port (e.g. RTSP's 55554).
+    if #rtsp_bound > 0 then restore_ports() end
+    rtsp_streams = {}
     rtsp_reqs, rtsp_match, rtsp_il, rtsp_bound, rtsp_bound_set = {}, {}, {}, {}, {}
 end
 
@@ -3196,6 +3209,7 @@ function p_rtsp.dissector(tvb, pinfo, tree)
     pinfo.cols.protocol = "RTSP"
     local fs = f_tcp_stream()
     local stream = fs and fs.value or 0
+    rtsp_streams[stream] = true
     local ports = get_ports(pinfo)
     local off, infos = 0, {}
     while off < len do
@@ -3240,6 +3254,13 @@ function p_rtsp.dissector(tvb, pinfo, tree)
     if #infos > 0 then pinfo.cols.info = table.concat(infos, ", ") end
     pinfo.cols.protocol = "RTSP"   -- interleaved payload dissectors may change it
     return len
+end
+
+rtsp_takeover = function(tvb, pinfo, tree)
+    local fs = f_tcp_stream()
+    local known = fs and rtsp_streams[fs.value] or false
+    if not (rtsp_looks_like(tvb, 0, known) or (known and tvb(0, 1):uint() == 0x24)) then return nil end
+    return p_rtsp.dissector(tvb, pinfo, tree)
 end
 
 local function rtsp_heuristic(tvb, pinfo, tree)
@@ -3297,6 +3318,11 @@ local function apply_rtsp_ports()
             end
         end
     end
+end
+
+restore_ports = function()
+    apply_ports()
+    apply_rtsp_ports()
 end
 
 p_udp.prefs_changed  = apply_ports

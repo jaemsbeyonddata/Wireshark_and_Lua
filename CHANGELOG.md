@@ -7,6 +7,14 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+### Fixed
+- RTSP messages showed as "TmNS" when their TCP connection used a port that a
+  Chapter 26 SETUP had bound to the TmNS decoder: a server using one port for
+  control and data, or a client reusing an earlier data port. They now decode
+  as RTSP.
+- Reloading a capture could leave an RTSP or TmNS preference port unregistered
+  after a SETUP had bound the same port.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added
