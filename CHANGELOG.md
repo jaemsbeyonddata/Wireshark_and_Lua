@@ -7,6 +7,8 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-29
+
 ### Changed
 - The Info column of RTSP messages starts with the source and destination
   ports, as Wireshark's TCP rows do (`41000 → 554  OPTIONS rtsp://...`).
