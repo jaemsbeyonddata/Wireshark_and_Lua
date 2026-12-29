@@ -7,6 +7,15 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+### Changed
+- The Info column of Chapter 10, Chapter 11 and TmNS packets starts with the
+  source and destination ports, as RTSP rows already do.
+
+### Fixed
+- Ethernet frames and MPEG-2 TS packets embedded in Chapter 11 packets no
+  longer write their own text, such as the inner ports, into the Info column,
+  and Chapter 10 video over UDP no longer shows as "MPEG TS" under Protocol.
+
 ## [1.3.1] - 2026-12-29
 
 ### Changed

@@ -821,6 +821,34 @@ local function add_ports(tree, fields, ports)
     tree:add(fields.dst_port, ports.dst):set_generated()
 end
 
+-- "src → dst  " to start the Info column with, as Wireshark's TCP/UDP rows do.
+local function ports_text(ports)
+    if ports.src == 0 and ports.dst == 0 then return "" end   -- not over UDP/TCP
+    return string.format("%d → %d  ", ports.src, ports.dst)
+end
+
+-- Start the Info column with the ports. One TCP segment
+-- can bring several calls (the end of a reassembled message, then the rest);
+-- Wireshark keeps the earlier call's text, so do not repeat the ports after it.
+local function start_info(pinfo, ports)
+    pinfo.cols.info = ""
+    local text = ports_text(ports)
+    if text ~= "" and not tostring(pinfo.cols.info):find(text, 1, true) then
+        pinfo.cols.info:append(text)
+    end
+end
+
+-- Hand embedded data to one of Wireshark's dissectors, keeping the Protocol and
+-- Info columns on the outer packet. The inner dissector may fence its Info text,
+-- which would make it survive the restore, so the fence is cleared first.
+local function call_embedded(dissector, tvb, pinfo, tree)
+    local proto_col, info_col = tostring(pinfo.cols.protocol), tostring(pinfo.cols.info)
+    dissector:call(tvb, pinfo, tree)
+    pinfo.cols.protocol:clear_fence()
+    pinfo.cols.info:clear_fence()
+    pinfo.cols.protocol, pinfo.cols.info = proto_col, info_col
+end
+
 --------------------------------------------------------------------------------
 -- SECTION 7: Time stamp helpers (secondary header and intra-packet stamps)
 --------------------------------------------------------------------------------
@@ -1354,7 +1382,7 @@ local video_decoder = function(tvb, pinfo, tree, off, len, ctx)
     while o + stride <= last do
         if ts_off == 8 then add_ipts(tree, tvb, o, ctx) end
         if p_ch11.prefs.video_subdissect and mp2t then
-            mp2t:call(tvb(o + ts_off, 188):tvb(), pinfo, tree)
+            call_embedded(mp2t, tvb(o + ts_off, 188):tvb(), pinfo, tree)
         else
             tree:add(f.raw, tvb(o + ts_off, 188)):append_text(" (TS packet)")
         end
@@ -1433,12 +1461,10 @@ decoders[0x68] = function(tvb, pinfo, tree, off, len, ctx)
                 -- to keep the packet list showing the OUTER Chapter 10 packet.
                 -- (Address columns are filled from pinfo.src/dst at the end
                 -- of dissection, so we restore the address objects.)
-                local proto_col = tostring(pinfo.cols.protocol)
                 local a = { pinfo.src, pinfo.dst, pinfo.net_src, pinfo.net_dst, pinfo.dl_src, pinfo.dl_dst }
-                eth:call(tvb(o + 12, avail):tvb(), pinfo, et)
+                call_embedded(eth, tvb(o + 12, avail):tvb(), pinfo, et)
                 pinfo.src, pinfo.dst, pinfo.net_src, pinfo.net_dst, pinfo.dl_src, pinfo.dl_dst =
                     a[1], a[2], a[3], a[4], a[5], a[6]
-                pinfo.cols.protocol = proto_col
             else
                 et:add(f.e_data, tvb(o + 12, avail))
             end
@@ -1723,8 +1749,9 @@ end
 function p_ch11.dissector(tvb, pinfo, tree)
     if tvb:len() < 4 or tvb(0, 2):le_uint() ~= 0xEB25 then return 0 end
     pinfo.cols.protocol = "CH11"
+    local ports = get_ports(pinfo)
     local used, infos = dissect_ch11_stream(tvb, pinfo, tree, 0)
-    pinfo.cols.info = table.concat(infos, " | ")
+    pinfo.cols.info = ports_text(ports) .. table.concat(infos, " | ")
     if used < tvb:len() then tree:add(f.raw, tvb(used)):append_text(" (trailing)") end
     return tvb:len()
 end
@@ -1760,7 +1787,9 @@ local function ch10udp_dissect(tvb, pinfo, tree)
     local fmt_be = bits(tvb(3, 1):uint(), 0, 4)
     if fmt_le ~= 1 and fmt_le ~= 3 and not (fmt_be == 2 and len >= 12) then return 0 end
     local t = tree:add(p_udp, tvb())
-    add_ports(t, fu, get_ports(pinfo))
+    local ports = get_ports(pinfo)
+    add_ports(t, fu, ports)
+    local ptext = ports_text(ports)
     local info, payload_off
 
     if fmt_le == 1 then
@@ -1776,7 +1805,7 @@ local function ch10udp_dissect(tvb, pinfo, tree)
             t:add_le(fu.seg_off,  tvb(8, 4))
             local soff = tvb(8, 4):le_uint()
             t:append_text(string.format(", Format 1 segmented, Seq %d, Ch %d, offset %d", seq, tvb(4, 2):le_uint(), soff))
-            pinfo.cols.info = string.format("Ch10 UDP F1 seq=%d segment ch=%d offset=%d", seq, tvb(4, 2):le_uint(), soff)
+            pinfo.cols.info = ptext .. string.format("Ch10 UDP F1 seq=%d segment ch=%d offset=%d", seq, tvb(4, 2):le_uint(), soff)
             if len > 12 then
                 if soff == 0 and tvb(12, 2):le_uint() == 0xEB25 then
                     dissect_ch11_packet(tvb, pinfo, tree, 12)   -- first segment: header visible
@@ -1811,7 +1840,7 @@ local function ch10udp_dissect(tvb, pinfo, tree)
         info = string.format("Ch10 UDP F3 src=%d seq=%d", srcid, dseq)
         if poff == 0 or poff == 2 then
             if len > 8 then t:add(fu.f3_cont, tvb(8)) end
-            pinfo.cols.info = info .. " (continuation, no packet start)"
+            pinfo.cols.info = ptext .. info .. " (continuation, no packet start)"
             return len
         elseif poff == 1 then
             payload_off = 8      -- unknown: try right after the header
@@ -1842,7 +1871,7 @@ local function ch10udp_dissect(tvb, pinfo, tree)
             tree:add(fu.trailing, tvb(payload_off + used))
         end
     end
-    pinfo.cols.info = info .. ": " .. table.concat(infos, " | ")
+    pinfo.cols.info = ptext .. info .. ": " .. table.concat(infos, " | ")
     return len
 end
 p_udp.dissector = ch10udp_dissect
@@ -1892,8 +1921,8 @@ p_tcp.fields = ftc
 
 function p_tcp.dissector(tvb, pinfo, tree)
     if tvb:len() >= 2 and tvb(0, 2):le_uint() ~= 0xEB25 then return 0 end
-    pinfo.cols.info = ""
     local ports = get_ports(pinfo)
+    start_info(pinfo, ports)
     local function pdu(ptvb, ppinfo, ptree)
         ppinfo.cols.protocol = "CH10-TCP"
         add_ports(ptree:add(p_tcp, ptvb()), ftc, ports)
@@ -2297,8 +2326,8 @@ local function dissect_tmns_message(tvb, pinfo, tree, ports)
 end
 
 function p_tmns.dissector(tvb, pinfo, tree)
-    pinfo.cols.info = ""
     local ports = get_ports(pinfo)
+    start_info(pinfo, ports)
     local o = 0
     -- A UDP datagram holds one message; loop anyway in case of concatenation.
     while o + 24 <= tvb:len() do
@@ -2356,8 +2385,8 @@ function p_tmns_tcp.dissector(tvb, pinfo, tree)
     local used = rtsp_takeover(tvb, pinfo, tree)
     if used then return used end
     pinfo.cols.protocol = "TmNS"
-    pinfo.cols.info = ""
     local ports = get_ports(pinfo)
+    start_info(pinfo, ports)
     local off = 0
     while off < len do
         local rem = len - off
@@ -3252,7 +3281,8 @@ function p_rtsp.dissector(tvb, pinfo, tree)
         end
     end
     if #infos > 0 then
-        pinfo.cols.info = string.format("%d → %d  %s", ports.src, ports.dst, table.concat(infos, ", "))
+        start_info(pinfo, ports)
+        pinfo.cols.info:append(table.concat(infos, ", "))
     end
     pinfo.cols.protocol = "RTSP"   -- interleaved payload dissectors may change it
     return len
