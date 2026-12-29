@@ -7,6 +7,8 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-29
+
 ### Changed
 - The Info column of Chapter 10, Chapter 11 and TmNS packets starts with the
   source and destination ports, as RTSP rows already do.

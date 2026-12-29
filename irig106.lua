@@ -174,7 +174,7 @@
 -- Plugin metadata shown in Help > About Wireshark > Plugins
 if set_plugin_info then
     set_plugin_info({
-        version     = "1.3.1",
+        version     = "1.3.2",
         description = "IRIG-106 Chapter 10/11 (incl. PCM) and TmNS (Chapter 24) dissectors",
         author      = "",
         repository  = "",
