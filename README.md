@@ -83,6 +83,8 @@ tmns.flags.eod == 1                end of data
 tmns.time_unlocked                 messages whose source is not PTP-locked
 tmns.expert.lock_lost              where a source lost PTP time lock
 tmns.a24.data_type == 0x19         Appendix 24-A packages carrying 1553
+ch10udp.src_port == 5000           source port (also ch10tcp, tmns, rtsplua)
+tmns.dst_port == 6000              destination port (same protocols)
 tmns.expert.resync                 TmNS TCP stream lost and regained sync
 rtsplua.method == "SETUP"          RTSP SETUP requests
 rtsplua.status >= 400              RTSP error replies

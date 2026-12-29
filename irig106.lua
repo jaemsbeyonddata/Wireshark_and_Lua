@@ -137,6 +137,8 @@
     tmns.a24.chan_id == 3                 Appendix 24-A messages for Ch11 channel 3
     tmns.a24.data_type == 0x19            Appendix 24-A packages carrying 1553
     ch10udp.seq                           UDP transfer sequence numbers
+    ch10udp.src_port == 5000              source port (also ch10tcp, tmns, rtsplua)
+    tmns.dst_port == 6000                 destination port (same protocols)
     rtsplua                               RTSP control messages
     rtsplua.method == "SETUP"             RTSP SETUP requests
     rtsplua.status >= 400                 RTSP error replies
@@ -436,6 +438,8 @@ local yesno   = { [0] = "No", [1] = "Yes" }
 
 ------------------------------- ch10udp ----------------------------------------
 local fu = {
+    src_port = ProtoField.uint16("ch10udp.src_port", "Source port", base.DEC),
+    dst_port = ProtoField.uint16("ch10udp.dst_port", "Destination port", base.DEC),
     -- Format 1 / Format 3 first byte (little-endian word, bits 3-0)
     format   = ProtoField.uint32("ch10udp.format", "Format", base.DEC, UDP_FORMATS, 0x0000000F),
     msgtype  = ProtoField.uint32("ch10udp.type", "Type of message", base.DEC, UDP_MSG_TYPES, 0x000000F0),
@@ -678,6 +682,8 @@ p_ch11.fields = f
 
 --------------------------------- tmns -----------------------------------------
 local ft = {
+    src_port = ProtoField.uint16("tmns.src_port", "Source port", base.DEC),
+    dst_port = ProtoField.uint16("tmns.dst_port", "Destination port", base.DEC),
     word0    = ProtoField.uint32("tmns.word0", "Header word 0", base.HEX),
     version  = ProtoField.uint32("tmns.version", "MessageVersion", base.DEC, nil, 0xF0000000),
     owc      = ProtoField.uint32("tmns.option_word_count", "OptionWordCount", base.DEC, nil, 0x0F000000),
@@ -800,6 +806,20 @@ local ext = {
                     expert.group.SEQUENCE, expert.severity.WARN),
 }
 p_tmns.experts = ext
+
+-- UDP/TCP ports of the packet being dissected. Take these before decoding any
+-- payload: an Ethernet frame inside a Chapter 11 packet goes to Wireshark's own
+-- dissectors, which overwrite pinfo.src_port / dst_port with the inner ports.
+local function get_ports(pinfo)
+    return { src = pinfo.src_port, dst = pinfo.dst_port }
+end
+
+-- Show those ports as generated items (they are not bytes of this protocol).
+local function add_ports(tree, fields, ports)
+    if ports.src == 0 and ports.dst == 0 then return end   -- not over UDP/TCP
+    tree:add(fields.src_port, ports.src):set_generated()
+    tree:add(fields.dst_port, ports.dst):set_generated()
+end
 
 --------------------------------------------------------------------------------
 -- SECTION 7: Time stamp helpers (secondary header and intra-packet stamps)
@@ -1740,6 +1760,7 @@ local function ch10udp_dissect(tvb, pinfo, tree)
     local fmt_be = bits(tvb(3, 1):uint(), 0, 4)
     if fmt_le ~= 1 and fmt_le ~= 3 and not (fmt_be == 2 and len >= 12) then return 0 end
     local t = tree:add(p_udp, tvb())
+    add_ports(t, fu, get_ports(pinfo))
     local info, payload_off
 
     if fmt_le == 1 then
@@ -1862,17 +1883,25 @@ end
 local function ch11_tcp_pdu_len(tvb, pinfo, offset)
     return tvb(offset + 4, 4):le_uint()
 end
-local function ch11_tcp_pdu(tvb, pinfo, tree)
-    pinfo.cols.protocol = "CH10-TCP"
-    local _, info = dissect_ch11_packet(tvb, pinfo, tree, 0)
-    if info then pinfo.cols.info:append(info .. " ") end
-    return tvb:len()
-end
 local p_tcp = Proto("ch10tcp", "IRIG 106 Chapter 10 TCP Stream")
+local ftc = {
+    src_port = ProtoField.uint16("ch10tcp.src_port", "Source port", base.DEC),
+    dst_port = ProtoField.uint16("ch10tcp.dst_port", "Destination port", base.DEC),
+}
+p_tcp.fields = ftc
+
 function p_tcp.dissector(tvb, pinfo, tree)
     if tvb:len() >= 2 and tvb(0, 2):le_uint() ~= 0xEB25 then return 0 end
     pinfo.cols.info = ""
-    dissect_tcp_pdus(tvb, tree, 24, ch11_tcp_pdu_len, ch11_tcp_pdu, true)
+    local ports = get_ports(pinfo)
+    local function pdu(ptvb, ppinfo, ptree)
+        ppinfo.cols.protocol = "CH10-TCP"
+        add_ports(ptree:add(p_tcp, ptvb()), ftc, ports)
+        local _, info = dissect_ch11_packet(ptvb, ppinfo, ptree, 0)
+        if info then ppinfo.cols.info:append(info .. " ") end
+        return ptvb:len()
+    end
+    dissect_tcp_pdus(tvb, tree, 24, ch11_tcp_pdu_len, pdu, true)
     return tvb:len()
 end
 
@@ -2107,7 +2136,7 @@ function p_tmns.init()
 end
 
 -- Decode one TmNSDataMessage that starts at tvb offset 0.
-local function dissect_tmns_message(tvb, pinfo, tree)
+local function dissect_tmns_message(tvb, pinfo, tree, ports)
     local len = tvb:len()
     if len < 24 then return 0 end
     -- Only MessageVersion 1 is defined; refuse anything else so a port bound
@@ -2129,6 +2158,7 @@ local function dissect_tmns_message(tvb, pinfo, tree)
 
     local t = tree:add(p_tmns, tvb(0, present))
     t:append_text(string.format(", MDID 0x%08X, Seq %d, Len %d", mdid, mdsn, mlen))
+    add_ports(t, ft, ports)
 
     -- Header ------------------------------------------------------------------
     local h = t:add(tvb(0, 24 + owc * 4 <= present and 24 + owc * 4 or 24), "TmNSMessageHeader")
@@ -2268,10 +2298,11 @@ end
 
 function p_tmns.dissector(tvb, pinfo, tree)
     pinfo.cols.info = ""
+    local ports = get_ports(pinfo)
     local o = 0
     -- A UDP datagram holds one message; loop anyway in case of concatenation.
     while o + 24 <= tvb:len() do
-        local used = dissect_tmns_message(tvb(o):tvb(), pinfo, tree)
+        local used = dissect_tmns_message(tvb(o):tvb(), pinfo, tree, ports)
         if used <= 0 then break end
         o = o + pad_to(used, 4)
     end
@@ -2318,6 +2349,7 @@ function p_tmns_tcp.dissector(tvb, pinfo, tree)
     if len == 0 then return 0 end
     pinfo.cols.protocol = "TmNS"
     pinfo.cols.info = ""
+    local ports = get_ports(pinfo)
     local off = 0
     while off < len do
         local rem = len - off
@@ -2330,7 +2362,7 @@ function p_tmns_tcp.dissector(tvb, pinfo, tree)
                 pinfo.desegment_offset, pinfo.desegment_len = off, mlen - rem
                 return len
             end
-            dissect_tmns_message(tvb(off, mlen):tvb(), pinfo, tree)
+            dissect_tmns_message(tvb(off, mlen):tvb(), pinfo, tree, ports)
             off = off + mlen
         else
             -- Out of sync: look for the next header that is either followed by
@@ -2351,6 +2383,7 @@ function p_tmns_tcp.dissector(tvb, pinfo, tree)
             local skip = (nxt or len) - off
             local t = tree:add(p_tmns_tcp, tvb(off, skip))
             t:set_text(string.format("IRIG 106 TmNS over TCP: %d bytes before the next message header", skip))
+            add_ports(t, ft, ports)
             t:add(ft.unsynced, tvb(off, skip))
             t:add_proto_expert_info(ext.resync, string.format("%d bytes skipped to resynchronise", skip))
             pinfo.cols.info:append(string.format("[%d bytes out of sync] ", skip))
@@ -2634,6 +2667,8 @@ p_rtsp.prefs.media = Pref.enum("Decode media ports from SETUP replies as", MEDIA
       { 3, "IRIG 106 Chapter 10 UDP transport", MEDIA_CH10 }, { 4, "TmNS data messages", MEDIA_TMNS } }, false)
 
 local frs = {
+    src_port = ProtoField.uint16("rtsplua.src_port", "Source port", base.DEC),
+    dst_port = ProtoField.uint16("rtsplua.dst_port", "Destination port", base.DEC),
     req_line  = ProtoField.string("rtsplua.request", "Request line"),
     resp_line = ProtoField.string("rtsplua.response", "Status line"),
     method    = ProtoField.string("rtsplua.method", "Method"),
@@ -2932,10 +2967,11 @@ local function rtsp_looks_like(tvb, off, allow_partial)
 end
 
 -- Decode one interleaved '$' frame (4-byte header + data).
-local function rtsp_interleaved(tvb, pinfo, tree, off, dlen, stream)
+local function rtsp_interleaved(tvb, pinfo, tree, off, dlen, stream, ports)
     local chan = tvb(off + 1, 1):uint()
     local it = tree:add(p_rtsp, tvb(off, 4 + dlen))
     it:set_text(string.format("RTSP interleaved frame: channel %d, %d bytes", chan, dlen))
+    add_ports(it, frs, ports)
     it:add(frs.il, tvb(off, 4 + dlen)):set_hidden()     -- filterable as rtsplua.interleaved
     it:add(frs.il_chan, tvb(off + 1, 1))
     it:add(frs.il_len, tvb(off + 2, 2))
@@ -2955,9 +2991,10 @@ local function rtsp_interleaved(tvb, pinfo, tree, off, dlen, stream)
 end
 
 -- Decode one complete RTSP text message: headers [off, off+hlen) + body.
-local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream)
+local function rtsp_message(tvb, pinfo, tree, off, hlen, blen, stream, ports)
     local hdr = tvb(off, hlen):raw()
     local mt = tree:add(p_rtsp, tvb(off, hlen + blen))
+    add_ports(mt, frs, ports)
 
     -- Walk lines keeping byte offsets for accurate highlighting.
     local lines, pos = {}, 1
@@ -3159,6 +3196,7 @@ function p_rtsp.dissector(tvb, pinfo, tree)
     pinfo.cols.protocol = "RTSP"
     local fs = f_tcp_stream()
     local stream = fs and fs.value or 0
+    local ports = get_ports(pinfo)
     local off, infos = 0, {}
     while off < len do
         local rem = len - off
@@ -3173,7 +3211,7 @@ function p_rtsp.dissector(tvb, pinfo, tree)
                 pinfo.desegment_offset, pinfo.desegment_len = off, 4 + dlen - rem
                 break
             end
-            infos[#infos + 1] = rtsp_interleaved(tvb, pinfo, tree, off, dlen, stream)
+            infos[#infos + 1] = rtsp_interleaved(tvb, pinfo, tree, off, dlen, stream, ports)
             off = off + 4 + dlen
         elseif rtsp_looks_like(tvb, off, true) then
             -- Find the blank line ending the headers.
@@ -3190,10 +3228,12 @@ function p_rtsp.dissector(tvb, pinfo, tree)
                 pinfo.desegment_offset, pinfo.desegment_len = off, hlen + cl - rem
                 break
             end
-            infos[#infos + 1] = rtsp_message(tvb, pinfo, tree, off, hlen, cl, stream) or "?"
+            infos[#infos + 1] = rtsp_message(tvb, pinfo, tree, off, hlen, cl, stream, ports) or "?"
             off = off + hlen + cl
         else
-            tree:add(p_rtsp, tvb(off, rem)):append_text(" (continuation / unrecognised data)")
+            local ct = tree:add(p_rtsp, tvb(off, rem))
+            ct:append_text(" (continuation / unrecognised data)")
+            add_ports(ct, frs, ports)
             break
         end
     end

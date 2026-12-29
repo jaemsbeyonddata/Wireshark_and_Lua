@@ -7,6 +7,11 @@ follow [Semantic Versioning](https://semver.org/). The version is the one
 
 ## [Unreleased]
 
+### Added
+- Source and destination UDP/TCP port fields: `src_port` and `dst_port` under
+  `ch10udp`, `ch10tcp`, `tmns` and `rtsplua`. Chapter 10 packets over TCP now
+  have a `ch10tcp` tree item to hold them.
+
 ## [1.2.0] - 2026-12-12
 
 ### Added
