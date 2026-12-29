@@ -104,7 +104,7 @@ header at the top of `irig106.lua`.
 Tested with TShark 4.2.2 (Lua 5.2) and TShark 5.0.0 (Lua 5.4.6). On both,
 every test capture (Chapter 10/11 over UDP and TCP, Appendix 24-A, TmNS over
 UDP and TCP, Chapter 26 RTSP sessions, PTP time-lock changes) decodes with no
-Lua errors, the same 328 fields register, and the plugin's protocol trees,
+Lua errors, the same 336 fields register, and the plugin's protocol trees,
 Info column and expert messages are identical. Only Wireshark's built-in
 TCP and PTP dissectors word a few things differently on 5.0. The file uses
 only APIs that have existed since Wireshark 3.6.
